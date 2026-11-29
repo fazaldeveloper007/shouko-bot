@@ -2886,12 +2886,16 @@ _roster_clarifications = voice_roster.Clarifications()
 async def on_resumed():
     global _voice_cache_connected
     _voice_cache_connected = True
+    if client.music:
+        await client.music.gateway_resumed()
 
 
 @client.event
 async def on_ready():
     global _voice_cache_connected
     _voice_cache_connected = True
+    if client.music:
+        await client.music.gateway_ready()
     log.info("%s is online as %s", BOT_NAME, client.user)
     await client.change_presence(activity=discord.Game(name=f"Genshin Impact | @{BOT_NAME} to chat"))
     # welcome_text_fn lets announcements generate a fresh sweet welcome line
