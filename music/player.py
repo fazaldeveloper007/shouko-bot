@@ -334,7 +334,12 @@ class Manager:
             perms = vc.permissions_for(me)
             if not all(getattr(perms, p, False) for p in ('view_channel','connect','speak','send_messages','embed_links')):
                 raise MusicError('Kristy needs View Channel, Connect, Speak, Send Messages and Embed Links here')
-            if me.voice and me.voice.channel: raise MusicError('Kristy is already in voice; leave that session first')
+            if me.voice and me.voice.channel:
+                # No live player here, so this is a leftover voice state (e.g. a leave that could not be
+                # confirmed while the gateway was reconnecting). Ask Discord to drop it once and re-check.
+                await self._clear_stale_voice(vc.guild)
+                me = vc.guild.me
+                if me.voice and me.voice.channel: raise MusicError('Kristy is already in voice; leave that session first')
             player = GuildPlayer(self, vc)
             self.players[gid] = player
             try: await player.connect()
@@ -342,6 +347,15 @@ class Manager:
                 self.players.pop(gid, None)
                 raise
             return player
+
+    async def _clear_stale_voice(self, guild, wait=6.0):
+        try: await asyncio.wait_for(guild.change_voice_state(channel=None, self_deaf=True), 5)
+        except Exception: return
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            voice = getattr(guild.me, 'voice', None)
+            if not (voice and voice.channel): return
+            await asyncio.sleep(.25)
 
     async def remove(self, player, reason=None):
         gid = player.channel.guild.id
