@@ -174,7 +174,19 @@ class Music:
                 await self.manager.remove(p, 'Voice session ended. Queue cleared.')
 
     async def gateway_disconnected(self):
-        # Do not silently resume voice under a changed main-gateway session.
+        # A websocket drop alone does not end voice: audio runs over the separate voice connection, and a
+        # RESUME replays what was missed. Only a NEW gateway session (re-identify) invalidates the voice
+        # state, so the decision waits for gateway_resumed (keep) or gateway_ready (close). Closing here made
+        # every reconnect cut the music, and the leave could not be confirmed while the gateway was down.
+        self.gateway_down = True
+
+    async def gateway_resumed(self):
+        self.gateway_down = False
+
+    async def gateway_ready(self):
+        if not getattr(self, 'gateway_down', False): return
+        self.gateway_down = False
+        # New session: do not silently resume voice under a changed main-gateway session.
         if getattr(self, 'live', None):
             await self.live.close()
         await self.manager.close()
