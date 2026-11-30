@@ -1968,6 +1968,83 @@ async def handle_summon(message, content):
     await _summon_reply(message, f"bhej diya {dest.mention} mein ✅")
 
 
+DIARY_EDITORS = {x.strip() for x in (os.getenv("DIARY_EDITORS") or "").split(",") if x.strip()}
+DIARY_CMD_RE = re.compile(
+    r"^\s*diary\s+<@!?(\d+)>\s*(show|dikha\w*|add|replace|remove|hata\w*|clear)?\s*[:\-]?\s*(.*)$",
+    re.I | re.S)
+
+
+OWN_DIARY_RE = re.compile(
+    r"^\s*(?:(?:show|dikha\w*|dikhao)\s+)?(?:meri|mera|my)\s+(?:diary|memory)(?:\s+(?:dikha\w*|show))?\s*[?.!]*\s*$"
+    r"|^\s*(?:what\s+do\s+you\s+(?:remember|know)\s+about\s+me|mere\s+baare\s+me\s+(?:kya|tujhe|tumhe)\s+\w*\s*yaad\w*)\s*[?.!]*\s*$",
+    re.I)
+
+
+def _can_edit_diary(author):
+    if "*" in DIARY_EDITORS:
+        return True
+    aid = str(getattr(author, "id", ""))
+    if OWNER_ID and aid == OWNER_ID:
+        return True
+    return aid in DIARY_EDITORS
+
+
+async def handle_diary_edit(message, content):
+    """'kristy diary @user show|add: x|replace: old => new|remove: words|clear'.
+    Code-only: validated and executed here, confirmed only after a successful save."""
+    if (not getattr(message, 'guild', None) or getattr(message.author, 'bot', False)
+            or getattr(message, 'webhook_id', None) or getattr(message, 'message_snapshots', None)):
+        return False
+    text = _addressed_text(content)
+    if OWN_DIARY_RE.match(text):
+        # a member can always see what Kristy remembers about them
+        lines = await asyncio.to_thread(diary.list_facts, message.author.id)
+        await _alias_reply(message, ("Tumhare baare me mujhe ye yaad hai:\n" + "\n".join(lines))
+                           if lines else "Abhi tumhare baare me mujhe kuch yaad nahi.")
+        return True
+    m = DIARY_CMD_RE.match(text)
+    if not m:
+        return False
+    target_id, verb, rest = int(m.group(1)), (m.group(2) or "show").lower(), m.group(3).strip()
+    target = next((u for u in (message.mentions or []) if u.id == target_id), None)
+    if target is None or getattr(target, 'bot', False):
+        return False
+    name = getattr(target, 'display_name', 'member')
+    if verb.startswith(("show", "dikha")):
+        lines = await asyncio.to_thread(diary.list_facts, target_id)
+        await _alias_reply(message, (f"{name} ke baare me mujhe ye yaad hai:\n" + "\n".join(lines))
+                           if lines else f"{name} ke baare me abhi kuch yaad nahi.")
+        return True  # reading is open to every member
+    if not _can_edit_diary(message.author):
+        await _alias_reply(message, "Dusre ki diary sirf owner (ya set editors) badal sakte hain.")
+        return True
+    origin = (message.guild.id, message.channel.id)
+    try:
+        if verb.startswith(("show", "dikha")):
+            lines = await asyncio.to_thread(diary.list_facts, target_id)
+            reply = (f"{name} ki diary:\n" + "\n".join(lines)) if lines else f"{name} ki diary khaali hai."
+        elif verb == "add":
+            saved = await asyncio.to_thread(diary.add_fact, target_id, rest, origin)
+            reply = f"{name} ki diary me add kiya: {saved}" if saved else "Add nahi hua (fact khaali ya save fail)."
+        elif verb == "replace":
+            old, _, new = rest.partition("=>")
+            n, saved = await asyncio.to_thread(diary.replace_fact, target_id, old, new, origin)
+            reply = (f"{n} purani entry hata ke ye likha: {saved}" if n
+                     else "Replace nahi hua: format 'replace: purane words => naya fact', aur purani entry milni chahiye.")
+        elif verb.startswith(("remove", "hata")):
+            n = await asyncio.to_thread(diary.remove_facts, target_id, rest)
+            reply = f"{n} entry hata di." if n else "Kuch nahi hata (match nahi mila)."
+        else:  # clear
+            _forget_epoch[target_id] = _forget_epoch.get(target_id, 0) + 1
+            await asyncio.to_thread(MemberStore(diary.MEMORY_DIR).forget, target_id)
+            reply = f"{name} ki poori diary hata di."
+    except Exception:
+        log.exception("diary edit failed")
+        reply = "Diary edit fail ho gaya, kuch confirm nahi kar rahi."
+    await _alias_reply(message, reply)
+    return True
+
+
 async def handle_self_diary(message, content):
     # Direct human messages only. Feedback can contain negation, unlike
     # action_text's summon grammar, but quoted/forwarded content is excluded.
@@ -3087,6 +3164,8 @@ async def on_message(message):
         return
 
     if await handle_self_diary(message, content):
+        return
+    if await handle_diary_edit(message, content):
         return
 
     # "forget me": delete this member's diary file, no AI call needed
