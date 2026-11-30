@@ -86,13 +86,13 @@ WELCOME_ENABLED = _flag("WELCOME_ENABLED", "1")
 WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID", "1438772091116847246").strip()
 BIRTHDAY_ENABLED = _flag("BIRTHDAY_ENABLED", "0")
 BIRTHDAY_CHANNEL_ID = os.getenv("BIRTHDAY_CHANNEL_ID", "1438772091116847247").strip()
-BIRTHDAY_TIME = os.getenv("BIRTHDAY_TIME", "22:00").strip()  # eve mode: 10 PM the night BEFORE the in-game birthday
+BIRTHDAY_TIME = os.getenv("BIRTHDAY_TIME", "09:05").strip()
 BIRTHDAY_TZ = os.getenv("BIRTHDAY_TZ", MORNING_TZ).strip()
 BIRTHDAY_PING = _flag("BIRTHDAY_PING", "0")
-BIRTHDAY_LAST_MINUTE = int(os.getenv("BIRTHDAY_LAST_MINUTE", str(24 * 60)))  # window ends at midnight local (minutes after midnight)
+BIRTHDAY_LAST_MINUTE = int(os.getenv("BIRTHDAY_LAST_MINUTE", str(12 * 60)))  # window ends at noon local (minutes after midnight)
 BIRTHDAY_LATE = os.getenv("BIRTHDAY_LATE", "").strip()  # one-time catch-up, "YYYY-MM-DD:Name": photo REQUIRED, never text-only
 BIRTHDAY_LATE_MAX_TRIES = 6
-BIRTHDAY_EVE = _flag("BIRTHDAY_EVE", "1")  # 1 = wish the evening before the birthday (default), 0 = same day
+BIRTHDAY_EVE = _flag("BIRTHDAY_EVE", "0")  # 0 = same day (default); 1 = wish the evening before (also set BIRTHDAY_TIME=22:00 BIRTHDAY_LAST_MINUTE=1440)
 BIRTHDAY_IMG_MAX_TRIES = 5            # failed image loads before the wish goes out as text only
 BIRTHDAY_IMAGE_CAP = 9 * 1024 * 1024  # splash arts run ~2 MB
 try:
@@ -730,7 +730,7 @@ async def _birthday_check(now):
     try:
         hh, mm = (int(x) for x in BIRTHDAY_TIME.split(":")[:2])
     except Exception:
-        hh, mm = (22, 0) if BIRTHDAY_EVE else (9, 5)
+        hh, mm = 9, 5
     if not (hh * 60 + mm <= minutes < BIRTHDAY_LAST_MINUTE):
         return
     if BIRTHDAY_EVE:
