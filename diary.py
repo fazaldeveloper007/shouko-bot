@@ -17,7 +17,7 @@ from pathlib import Path
 log = logging.getLogger("kristy.diary")
 
 MEMORY_DIR = Path(os.getenv("MEMORY_DIR") or (Path(__file__).resolve().parent / "memory"))
-MAX_FACTS = 40        # facts kept per member; oldest are pruned when full
+MAX_FACTS = 0         # 0 = never auto-prune: a remembered fact stays until someone asks to delete it
 MAX_FACT_CHARS = 140  # one fact = one short line
 MAX_NAME_CHARS = 40
 
@@ -128,7 +128,7 @@ def load(user_id):
         return {
             "v": 1,
             "name": clean_fact(name)[:MAX_NAME_CHARS] if isinstance(name, str) else "",
-            "facts": facts[-MAX_FACTS:],
+            "facts": facts[-MAX_FACTS:] if MAX_FACTS else facts,
             "updated": data.get("updated") if isinstance(data.get("updated"), (int, float)) else 0,
         }
     except FileNotFoundError:
@@ -169,7 +169,7 @@ def merge(diary, new_facts, name=None, now=None, origin=None):
 
     Exact/near duplicates are replaced by the newer wording (so updates like
     'main is Hu Tao' -> 'main is Furina' refresh instead of piling up); when
-    over MAX_FACTS the oldest facts are pruned.
+    over a non-zero MAX_FACTS the oldest facts are pruned (default: never).
     """
     now = now if now is not None else int(time.time())
     facts = diary.setdefault("facts", [])
@@ -187,7 +187,7 @@ def merge(diary, new_facts, name=None, now=None, origin=None):
         if isinstance(origin, (tuple, list)) and len(origin) == 2 and all(type(x) is int for x in origin):
             rec["ch"], rec["g"] = origin
         facts.append(rec)
-    if len(facts) > MAX_FACTS:
+    if MAX_FACTS and len(facts) > MAX_FACTS:
         facts.sort(key=lambda x: x.get("ts") or 0)  # stable: oldest first
         del facts[: len(facts) - MAX_FACTS]
     clean_name = clean_fact(name)[:MAX_NAME_CHARS] if isinstance(name, str) else ""
