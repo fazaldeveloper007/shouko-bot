@@ -86,10 +86,14 @@ WELCOME_ENABLED = _flag("WELCOME_ENABLED", "1")
 WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID", "1438772091116847246").strip()
 BIRTHDAY_ENABLED = _flag("BIRTHDAY_ENABLED", "0")
 BIRTHDAY_CHANNEL_ID = os.getenv("BIRTHDAY_CHANNEL_ID", "1438772091116847247").strip()
-BIRTHDAY_TIME = os.getenv("BIRTHDAY_TIME", "09:05").strip()
+BIRTHDAY_TIME = os.getenv("BIRTHDAY_TIME", "22:00").strip()  # eve mode: 10 PM the night BEFORE the in-game birthday
 BIRTHDAY_TZ = os.getenv("BIRTHDAY_TZ", MORNING_TZ).strip()
 BIRTHDAY_PING = _flag("BIRTHDAY_PING", "0")
-BIRTHDAY_LAST_MINUTE = 12 * 60        # approved window ends at noon local
+BIRTHDAY_LAST_MINUTE = int(os.getenv("BIRTHDAY_LAST_MINUTE", str(24 * 60)))  # window ends at midnight local (minutes after midnight)
+BIRTHDAY_LATE = os.getenv("BIRTHDAY_LATE", "").strip()  # one-time catch-up, "YYYY-MM-DD:Name": photo REQUIRED, never text-only
+BIRTHDAY_LATE_MAX_TRIES = 6
+BIRTHDAY_EVE = _flag("BIRTHDAY_EVE", "1")  # 1 = wish the evening before the birthday (default), 0 = same day
+BIRTHDAY_IMG_MAX_TRIES = 5            # failed image loads before the wish goes out as text only
 BIRTHDAY_IMAGE_CAP = 9 * 1024 * 1024  # splash arts run ~2 MB
 try:
     CHECK_MINUTES = max(15, int(os.getenv("ANNOUNCE_CHECK_MINUTES", "60")))
@@ -231,10 +235,18 @@ async def fetch_bytes(url, cap):
         if r.status != 200:
             return None, None
         ctype = (r.headers.get("Content-Type") or "").lower()
-        data = await r.content.read(cap + 1)
-        if len(data) > cap:
-            return None, None
-        return data, ctype
+        # StreamReader.read(n) returns whatever has arrived (up to n bytes), NOT the whole body: on a slow
+        # or VPN link that gave 600 B..10 KB fragments of a 700 KB image. Read until EOF, bounded by cap.
+        chunks, total = [], 0
+        while True:
+            chunk = await r.content.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                return None, None
+            chunks.append(chunk)
+        return b"".join(chunks), ctype
 
 def sniff_image(data):
     """Return 'png'/'jpg'/'gif'/'webp' when data starts with that format's
@@ -718,9 +730,12 @@ async def _birthday_check(now):
     try:
         hh, mm = (int(x) for x in BIRTHDAY_TIME.split(":")[:2])
     except Exception:
-        hh, mm = 9, 5
+        hh, mm = (22, 0) if BIRTHDAY_EVE else (9, 5)
     if not (hh * 60 + mm <= minutes < BIRTHDAY_LAST_MINUTE):
         return
+    if BIRTHDAY_EVE:
+        # The wish goes out the evening before: look up tomorrow's characters.
+        now = now + datetime.timedelta(days=1)
     todays = list(BIRTHDAYS.get((now.month, now.day), ()))
     if (now.month, now.day) == (2, 28):
         try:
@@ -777,13 +792,19 @@ async def _birthday_check(now):
                             "(ctype=%r, %d bytes); treating as failed load",
                             name, ctype, len(data))
                 data = None
+        image = None
         if not data:
             fails[name] = fails.get(name, 0) + 1
             save_state()
-            log.warning("announcements: birthday image load failed for %s (try %d), will retry",
+            if fails[name] < BIRTHDAY_IMG_MAX_TRIES:
+                log.warning("announcements: birthday image load failed for %s (try %d of %d), will retry",
+                            name, fails[name], BIRTHDAY_IMG_MAX_TRIES)
+                continue
+            # Bounded: a bad image must never block the wish itself.
+            log.warning("announcements: birthday image for %s failed %d times; posting the wish as text only",
                         name, fails[name])
-            continue
-        image = (data, sniff_image(data) or ("png" if "png" in (ctype or "") else "jpg"))
+        else:
+            image = (data, sniff_image(data) or ("png" if "png" in (ctype or "") else "jpg"))
         text = _birthday_text(name, BIRTHDAY_EMOJI.get(name, ''), line)
         if await _post(BIRTHDAY_CHANNEL_ID, text, f"birthday {name}", image=image):
             if not DRY_RUN:
@@ -794,11 +815,51 @@ async def _birthday_check(now):
                         _state["birthday_img_fail"].pop(old, None)
                 save_state()
 
+async def _birthday_late_check(now):
+    """One-time late wish (BIRTHDAY_LATE="YYYY-MM-DD:Name"). Posts the standard
+    wish ONLY with a fully loaded, valid photo. If the photo cannot be loaded
+    after a few tries it is skipped for good: never a text-only late post."""
+    if not BIRTHDAY_LATE or ":" not in BIRTHDAY_LATE:
+        return
+    day, name = (x.strip() for x in BIRTHDAY_LATE.split(":", 1))
+    done = _state["birthday_done"].setdefault(day, [])
+    if name in done:
+        return
+    md = None
+    try:
+        d = datetime.date.fromisoformat(day)
+        md = (d.month, d.day)
+    except ValueError:
+        return
+    url = next((u for n, u in BIRTHDAYS.get(md, ()) if n == name), None)
+    line = BIRTHDAY_LINES.get(name)
+    if not url or not line:
+        log.warning("announcements: late birthday %s/%s not in table; ignoring", day, name)
+        return
+    fails = _state["birthday_img_fail"].setdefault("late", {})
+    data, ctype = await fetch_bytes(url, BIRTHDAY_IMAGE_CAP)
+    if data and not valid_image(data):
+        data = None
+    if not data:
+        fails[name] = fails.get(name, 0) + 1
+        if fails[name] >= BIRTHDAY_LATE_MAX_TRIES:
+            log.warning("announcements: late birthday photo for %s never loaded; skipping (no text-only)", name)
+            done.append(name)
+        save_state()
+        return
+    image = (data, sniff_image(data) or "png")
+    text = _birthday_text(name, BIRTHDAY_EMOJI.get(name, ''), line)
+    if await _post(BIRTHDAY_CHANNEL_ID, text, f"birthday {name} (late)", image=image):
+        if not DRY_RUN:
+            done.append(name)
+            save_state()
+
 async def birthday_loop():
     await client_ref.wait_until_ready()
     while True:
         try:
             if BIRTHDAY_ENABLED and not _state_broken:
+                await _birthday_late_check(_now_local(BIRTHDAY_TZ))
                 await _birthday_check(_now_local(BIRTHDAY_TZ))
         except Exception:
             log.exception("announcements: birthday loop error")
