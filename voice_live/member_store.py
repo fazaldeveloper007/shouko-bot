@@ -65,7 +65,7 @@ class MemberStore:
     def _read(self, owner):
         path = self.directory / (str(owner) + '.json')
         try:
-            if path.stat().st_size > 65536:
+            if path.stat().st_size > 524288:
                 raise MemoryErrorCode('MEMORY_STORE_INVALID')
             data = json.loads(path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -74,7 +74,7 @@ class MemberStore:
             raise MemoryErrorCode('MEMORY_STORE_INVALID') from None
         if (not isinstance(data, dict) or data.get('v') != 1
                 or not isinstance(data.get('name'), str) or len(data['name']) > 40
-                or not isinstance(data.get('facts'), list) or len(data['facts']) > 40):
+                or not isinstance(data.get('facts'), list) or len(data['facts']) > 2000):
             raise MemoryErrorCode('MEMORY_STORE_INVALID')
         for item in data['facts']:
             if (not isinstance(item, dict) or not isinstance(item.get('ts'), (float, int))
