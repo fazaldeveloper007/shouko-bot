@@ -2537,6 +2537,32 @@ def _requeue_exchanges(user_id, exchanges):
     _pending[user_id] = deduped[-12:]
     _last_extract.pop(user_id, None)  # the failure must not start the cooldown
 
+_mention_ctx = {}   # speaker id -> {mentioned member id: display name}, for one unified diary per person
+
+
+async def _save_others(speaker, speaker_name, raw, mention_map, channel):
+    """Facts the speaker stated about mentioned members go into THAT member's
+    single diary (attributed), instead of living only in the speaker's own."""
+    ids = list(mention_map)
+    found = diary.parse_others(raw, len(ids))
+    origin = ((channel.id, channel.guild.id)
+              if channel is not None and getattr(channel, 'guild', None) is not None else None)
+    saved = 0
+    for idx, fact in found:
+        bid = ids[idx]
+        if bid == speaker:
+            continue
+        try:
+            store = MemberStore(diary.MEMORY_DIR)
+            gen, _mem = await asyncio.to_thread(store.snapshot, bid)
+            await asyncio.to_thread(store.merge_reviewed, bid, expected_generation=gen,
+                                    facts=(diary.attribute(fact, speaker_name),), merge=diary.merge, origin=origin)
+            saved += 1
+        except Exception as e:
+            log.warning("Unified diary write for %s failed: %s", bid, type(e).__name__)
+    return saved
+
+
 async def extract_and_save(user_id, display_name, exchanges, epoch, channel=None, generation=None):
     # dedicated background task: label its extractor calls (overrides any
     # label inherited from the task that spawned it)
@@ -2563,8 +2589,10 @@ async def extract_and_save(user_id, display_name, exchanges, epoch, channel=None
                 if generation is None or current_generation != generation:
                     _save_pending.discard(user_id)
                     return
+                mention_map = dict(_mention_ctx.get(user_id) or {})
                 async with retrying.request_scope():
-                    raw = await call_extractor(diary.extraction_prompt(mem, display_name, exchanges))
+                    raw = await call_extractor(diary.extraction_prompt(
+                        mem, display_name, exchanges, list(mention_map.values()) or None))
                 name, facts, parsed = diary.parse_extraction(raw)
                 if not parsed:
                     raise ValueError(f"extractor returned unusable output: {raw[:160]!r}")
@@ -2579,6 +2607,11 @@ async def extract_and_save(user_id, display_name, exchanges, epoch, channel=None
                                 if channel is not None and getattr(channel, 'guild', None) is not None
                                 else None))
                     log.info("Diary updated for %s (+%d facts, %d total)", user_id, len(facts), len(mem["facts"]))
+                if mention_map:
+                    n_other = await _save_others(user_id, display_name, raw, mention_map, channel)
+                    _mention_ctx.pop(user_id, None)
+                    if n_other:
+                        log.info("Unified diary: %d facts about mentioned members saved for %s", n_other, user_id)
                 # An empty result is not a saved explicit request. Never give
                 # the saved confirmation if no facts/name reached disk.
                 ok = bool(facts or name) or not confirming
@@ -3476,6 +3509,16 @@ async def on_message(message):
             buf.append((speaker, content[:300]))
             buf.append((BOT_NAME, reply[:300]))
         del buf[:-12]  # keep at most the last 6 exchanges
+        try:
+            ctx = _mention_ctx.setdefault(user_id, {})
+            for mm in list(getattr(message, 'mentions', None) or [])[:5]:
+                if (isinstance(getattr(mm, 'id', None), int) and mm.id != user_id
+                        and not getattr(mm, 'bot', False)):
+                    ctx[mm.id] = getattr(mm, 'display_name', '') or 'member'
+            while len(ctx) > 5:
+                ctx.pop(next(iter(ctx)))
+        except Exception:
+            pass
         maybe_schedule_extraction(user_id, speaker, content, message.channel)
 
 
