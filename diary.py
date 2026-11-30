@@ -295,10 +295,53 @@ def parse_extraction(raw):
     return name, facts[:8], True
 
 
-def extraction_prompt(diary, display_name, exchanges):
+def parse_others(raw, count):
+    """Facts the speaker stated about OTHER mentioned members -> [(index, fact)].
+    index is 0-based into the numbered mention list the prompt gave; anything out
+    of range or malformed is dropped (the model never supplies a member id)."""
+    if not isinstance(raw, str) or count <= 0:
+        return []
+    data = None
+    for candidate in (raw.strip(), *re.findall(r"\{.*\}", raw, re.DOTALL)):
+        try:
+            data = json.loads(candidate)
+            break
+        except Exception:
+            continue
+    if not isinstance(data, dict) or not isinstance(data.get("others"), list):
+        return []
+    out = []
+    for item in data["others"][:8]:
+        if not isinstance(item, dict):
+            continue
+        n, fact = item.get("member"), item.get("fact")
+        if type(n) is int and 1 <= n <= count and isinstance(fact, str) and clean_fact(fact):
+            out.append((n - 1, clean_fact(fact)))
+    return out
+
+
+def attribute(fact, speaker, limit=MAX_FACT_CHARS):
+    """'<fact> (said by <speaker>)' within the one-line fact limit."""
+    tag = f" (said by {clean_fact(speaker)[:24]})"
+    return clean_fact(clean_fact(fact)[: max(10, limit - len(tag))] + tag)
+
+
+def extraction_prompt(diary, display_name, exchanges, others=None):
     """exchanges: list of (speaker, text). Returns the prompt for the extractor."""
     known = "\n".join(f"- {x['t']}" for x in diary.get("facts", [])) or "(nothing yet)"
     convo = "\n".join(f"{who}: {text}" for who, text in exchanges)
+    mention_part = ""
+    json_fmt = "Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", \"facts\": [\"...\"]}. "
+    if others:
+        mention_part = (
+            "\nOther members mentioned by the speaker (numbered): "
+            + "; ".join(f"{i + 1}) {n}" for i, n in enumerate(others))
+            + ". If the speaker states a durable fact about one of THEM (not about the speaker), "
+            "put it in \"others\" with that number; it goes into that member's own single diary. "
+            "Only plain statements of fact by the speaker, never jokes, guesses or Kristy's own words.\n"
+        )
+        json_fmt = ("Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", "
+                    "\"facts\": [\"...\"], \"others\": [{\"member\": 1, \"fact\": \"...\"}]}. ")
     return (
         f"You maintain a private diary about a Discord member called \"{display_name}\".\n"
         "From the conversation below, extract NEW durable facts about THEM that are worth remembering "
@@ -309,9 +352,8 @@ def extraction_prompt(diary, display_name, exchanges):
         "merely guessed. Never store passwords, tokens, phone numbers, addresses or other sensitive data. "
         "If something contradicts a known fact, write the updated fact in full.\n"
         "Each fact: one short sentence, max 15 words, third person (e.g. \"Mains Furina and loves her\").\n\n"
-        f"Already known:\n{known}\n\nConversation:\n{convo}\n\n"
-        "Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", \"facts\": [\"...\"]}. "
-        "Use an empty facts list if there is nothing new."
+        f"Already known:\n{known}\n{mention_part}\nConversation:\n{convo}\n\n"
+        + json_fmt + "Use an empty facts list if there is nothing new."
     )
 
 
