@@ -97,6 +97,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         announcements.BIRTHDAY_PING = False
         announcements.BIRTHDAY_TIME = "09:05"
         announcements.BIRTHDAY_LAST_MINUTE = 720
+        announcements.BIRTHDAY_EVE = False
         announcements.DRY_RUN = False
         self.posts = []
 
@@ -172,24 +173,46 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
             await announcements._birthday_check(datetime.datetime(2027, 12, 18, 9, 5))
         self.assertEqual(len(self.posts), 1)
 
-    async def test_image_failure_never_posts_text_only(self):
+    async def test_image_failure_retries_then_posts_text_only(self):
         now = datetime.datetime(2027, 12, 18, 9, 30)
         p = self.patched(self.fake_bytes_fail)
         with patch.dict(announcements.BIRTHDAY_LOCAL_ART, {}, clear=True):  # force CDN path
             with p[0], p[1], p[2]:
-                for _ in range(4):
+                for _ in range(announcements.BIRTHDAY_IMG_MAX_TRIES - 1):
                     await announcements._birthday_check(now)
-            self.assertFalse(self.posts)  # photo is required; no text-only post
-            self.assertNotIn('Neuvillette',
-                             announcements._state['birthday_done'].get('2027-12-18', []))
-            self.assertEqual(
-                announcements._state['birthday_img_fail']['2027-12-18']['Neuvillette'], 4)
-            # art recovers later inside the window: post goes out with the image
-            q = self.patched(self.fake_bytes_ok)
-            with q[0], q[1], q[2]:
+                self.assertFalse(self.posts)  # still retrying
                 await announcements._birthday_check(now)
-            self.assertEqual(len(self.posts), 1)
-            self.assertIsNotNone(self.posts[0][3])
+            self.assertEqual(len(self.posts), 1)  # bounded: text-only wish goes out
+            self.assertIsNone(self.posts[0][3])
+            self.assertIn('HAPPY BIRTHDAY NEUVILLETTE', self.posts[0][1])
+            self.assertEqual(announcements._state['birthday_done']['2027-12-18'], ['Neuvillette'])
+
+    async def test_persisted_huge_fail_count_goes_text_only_at_once(self):
+        now = datetime.datetime(2027, 12, 18, 9, 30)
+        announcements._state['birthday_img_fail']['2027-12-18'] = {'Neuvillette': 341}
+        p = self.patched(self.fake_bytes_fail)
+        with patch.dict(announcements.BIRTHDAY_LOCAL_ART, {}, clear=True):
+            with p[0], p[1], p[2]:
+                await announcements._birthday_check(now)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIsNone(self.posts[0][3])
+
+    async def test_eve_mode_posts_at_10pm_for_tomorrows_character(self):
+        announcements.BIRTHDAY_EVE = True
+        announcements.BIRTHDAY_TIME = "22:00"
+        announcements.BIRTHDAY_LAST_MINUTE = 1440
+        p = self.patched(self.fake_bytes_ok)
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(datetime.datetime(2026, 12, 1, 21, 59))
+            self.assertFalse(self.posts)  # before 10 PM
+            await announcements._birthday_check(datetime.datetime(2026, 12, 1, 22, 0))
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn('HAPPY BIRTHDAY GANYU', self.posts[0][1])
+        self.assertEqual(announcements._state['birthday_done']['2026-12-02'], ['Ganyu'])
+        self.posts.clear()
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(datetime.datetime(2026, 12, 1, 22, 30))
+        self.assertFalse(self.posts)  # no double post
 
     async def test_invalid_or_placeholder_image_never_posts_then_recovers(self):
         now = datetime.datetime(2027, 12, 18, 9, 30)
@@ -261,6 +284,26 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.posts)
 
 
+class LateTests(CheckTests):
+    async def test_late_posts_only_with_photo_once(self):
+        now = datetime.datetime(2026, 11, 30, 16, 30)
+        with patch.object(announcements, 'BIRTHDAY_LATE', '2026-11-30:Kaeya'):
+            p = self.patched(self.fake_bytes_fail)
+            with p[0], p[1], p[2]:
+                for _ in range(announcements.BIRTHDAY_LATE_MAX_TRIES + 2):
+                    await announcements._birthday_late_check(now)
+            self.assertFalse(self.posts)  # never text-only
+        announcements._state = announcements._default_state()
+        with patch.object(announcements, 'BIRTHDAY_LATE', '2026-11-30:Kaeya'):
+            p = self.patched(self.fake_bytes_ok)
+            with p[0], p[1], p[2]:
+                await announcements._birthday_late_check(now)
+                await announcements._birthday_late_check(now)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIsNotNone(self.posts[0][3])
+        self.assertIn('HAPPY BIRTHDAY KAEYA', self.posts[0][1])
+
+
 class SniffTests(unittest.TestCase):
     def test_magic_bytes(self):
         sniff = announcements.sniff_image
@@ -281,6 +324,7 @@ class NonImageBytesTests(unittest.IsolatedAsyncioTestCase):
         announcements.BIRTHDAY_PING = False
         announcements.BIRTHDAY_TIME = "09:05"
         announcements.BIRTHDAY_LAST_MINUTE = 720
+        announcements.BIRTHDAY_EVE = False
         announcements.DRY_RUN = False
         self.posts = []
 
@@ -499,3 +543,27 @@ class PostImageVerifyTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FetchChunkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_whole_body_across_chunks(self):
+        parts = [b'a' * 1000, b'b' * 500, b'']
+        class R:
+            status = 200
+            headers = {'Content-Type': 'image/png'}
+            class content:
+                @staticmethod
+                async def read(n):
+                    return parts.pop(0)
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+        class S:
+            def get(self, url): return R()
+        async def fake_http(): return S()
+        with patch.object(announcements, 'http', fake_http):
+            data, ct = await announcements.fetch_bytes('u', 10**6)
+        self.assertEqual(len(data), 1500)
+        parts[:] = [b'a' * 1000, b'b' * 500, b'']
+        with patch.object(announcements, 'http', fake_http):
+            data, ct = await announcements.fetch_bytes('u', 1200)
+        self.assertIsNone(data)
