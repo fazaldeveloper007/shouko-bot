@@ -98,6 +98,48 @@ def _similar(a, b):
     return len(ta & tb) / len(ta | tb) >= 0.6
 
 
+MOOD_MIN, MOOD_MAX = -10, 10
+MOOD_DECAY_DAYS = 7   # the score drifts one step back toward 0 per this many quiet days
+
+
+def _clamp_mood(v):
+    return max(MOOD_MIN, min(MOOD_MAX, v)) if type(v) is int else 0
+
+
+def effective_mood(diary_data, now=None):
+    """Stored score with decay toward 0 so a grudge cannot last forever."""
+    now = now if now is not None else time.time()
+    m = _clamp_mood((diary_data or {}).get("mood"))
+    ts = (diary_data or {}).get("mood_ts") or 0
+    if not m or not ts:
+        return m
+    steps = int(max(0, now - ts) // (MOOD_DECAY_DAYS * 86400))
+    return m - min(steps, abs(m)) if m > 0 else m + min(steps, abs(m))
+
+
+def apply_mood(diary_data, delta, now=None):
+    """Apply a -1/0/+1 nudge (model output is clamped here, in code)."""
+    if type(delta) is not int or delta == 0:
+        return diary_data
+    now = now if now is not None else time.time()
+    diary_data["mood"] = _clamp_mood(effective_mood(diary_data, now) + max(-1, min(1, delta)))
+    diary_data["mood_ts"] = int(now)
+    return diary_data
+
+
+def mood_block(diary_data, now=None):
+    m = effective_mood(diary_data, now)
+    if m <= -5:
+        return ("\nYour mood toward this member is sour right now (they were rude, ignored you, or praised "
+                "other bots). Keep it playful: skip cute emojis with them, tease about an old L they had, "
+                "and make them earn it back with an apology or a compliment, then forgive. Never be cruel, "
+                "and drop it completely if they seem upset or vulnerable.")
+    if m >= 8:
+        return ("\nYou are very fond of this member right now: your hidden soft side shows more often "
+                "(still wrapped in a little tsundere denial).")
+    return ""
+
+
 def empty_diary():
     return {"v": 1, "name": "", "facts": [], "updated": 0}
 
@@ -125,12 +167,16 @@ def load(user_id):
                     rec["ch"], rec["g"] = ch, g
                 facts.append(rec)
         name = data.get("name")
-        return {
+        out = {
             "v": 1,
             "name": clean_fact(name)[:MAX_NAME_CHARS] if isinstance(name, str) else "",
             "facts": facts[-MAX_FACTS:] if MAX_FACTS else facts,
             "updated": data.get("updated") if isinstance(data.get("updated"), (int, float)) else 0,
         }
+        if _clamp_mood(data.get("mood")):
+            out["mood"] = _clamp_mood(data.get("mood"))
+            out["mood_ts"] = data.get("mood_ts") if isinstance(data.get("mood_ts"), (int, float)) else 0
+        return out
     except FileNotFoundError:
         return empty_diary()
     except Exception as e:
@@ -259,6 +305,9 @@ def prompt_block(diary, display_name=""):
         lines.append(f"- Likes to be called: {diary['name']}")
     for item in diary.get("facts", []):
         lines.append(f"- {item['t']}")
+    mb = mood_block(diary)
+    if mb:
+        lines.append(mb.strip())
     lines.append(
         "Use these naturally when they fit, like a friend who remembers. Do not recite the list, "
         "and do not mention a note you are unsure about as if it were certain."
@@ -293,6 +342,23 @@ def parse_extraction(raw):
     facts = [f for f in facts if isinstance(f, str)] if isinstance(facts, list) else []
     name = data.get("name") if isinstance(data.get("name"), str) else None
     return name, facts[:8], True
+
+
+def parse_mood(raw):
+    """-1, 0 or +1 from the extractor JSON; anything else is 0 (code-validated)."""
+    try:
+        text = (raw or "").strip()
+        for candidate in (text, *re.findall(r"\{.*\}", text, re.DOTALL)):
+            try:
+                v = json.loads(candidate).get("mood")
+                break
+            except Exception:
+                continue
+        else:
+            return 0
+        return v if type(v) is int and v in (-1, 1) else 0
+    except Exception:
+        return 0
 
 
 def parse_others(raw, count):
@@ -330,8 +396,11 @@ def extraction_prompt(diary, display_name, exchanges, others=None):
     """exchanges: list of (speaker, text). Returns the prompt for the extractor."""
     known = "\n".join(f"- {x['t']}" for x in diary.get("facts", [])) or "(nothing yet)"
     convo = "\n".join(f"{who}: {text}" for who, text in exchanges)
+    mood_part = ("Also judge the speaker's treatment of Kristy in this conversation: \"mood\": +1 if they were "
+                 "nice, kind, or complimented her, -1 if they were rude, ignored her, mocked her, or praised other "
+                 "bots over her, 0 otherwise. ")
     mention_part = ""
-    json_fmt = "Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", \"facts\": [\"...\"]}. "
+    json_fmt = "Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", \"facts\": [\"...\"], \"mood\": 0}. "
     if others:
         mention_part = (
             "\nOther members mentioned by the speaker (numbered): "
@@ -341,7 +410,7 @@ def extraction_prompt(diary, display_name, exchanges, others=None):
             "Only plain statements of fact by the speaker, never jokes, guesses or Kristy's own words.\n"
         )
         json_fmt = ("Reply with ONLY JSON: {\"name\": \"preferred name or empty string\", "
-                    "\"facts\": [\"...\"], \"others\": [{\"member\": 1, \"fact\": \"...\"}]}. ")
+                    "\"facts\": [\"...\"], \"mood\": 0, \"others\": [{\"member\": 1, \"fact\": \"...\"}]}. ")
     return (
         f"You maintain a private diary about a Discord member called \"{display_name}\".\n"
         "From the conversation below, extract NEW durable facts about THEM that are worth remembering "
@@ -353,7 +422,7 @@ def extraction_prompt(diary, display_name, exchanges, others=None):
         "If something contradicts a known fact, write the updated fact in full.\n"
         "Each fact: one short sentence, max 15 words, third person (e.g. \"Mains Furina and loves her\").\n\n"
         f"Already known:\n{known}\n{mention_part}\nConversation:\n{convo}\n\n"
-        + json_fmt + "Use an empty facts list if there is nothing new."
+        + json_fmt + mood_part + "Use an empty facts list if there is nothing new."
     )
 
 
