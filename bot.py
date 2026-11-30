@@ -48,6 +48,7 @@ import discord
 from persona import SYSTEM_PROMPT
 from gifs import GIFS, CHARACTER_GIFS
 import diary
+import presence_roast
 from voice_live.member_store import MemberStore
 import aliases
 import retrying
@@ -1343,6 +1344,30 @@ def ping_reply_text(user_id, text, ping=False):
     return text
 
 
+SPLIT_MARK = "|||"
+SPLIT_MAX_PARTS = 3
+SPLIT_DELAY = (0.8, 1.5)
+
+
+def split_double_text(text, limit=MAX_REPLY_CHARS):
+    """Rapid-fire "double texting": the model separates thoughts with |||.
+    Returns (chunks, split) where split is True when the parts should go out
+    as separate bubbles with a short typing delay. Max 3 parts; extra parts
+    are folded into the last one so nothing is lost."""
+    text = text or ""
+    if SPLIT_MARK not in text:
+        return chunk_reply(text, limit), False
+    parts = [p.strip() for p in text.split(SPLIT_MARK) if p.strip()]
+    if len(parts) > SPLIT_MAX_PARTS:
+        parts = parts[:SPLIT_MAX_PARTS - 1] + [" ".join(parts[SPLIT_MAX_PARTS - 1:])]
+    if not parts:
+        return [""], False
+    out = []
+    for p in parts:
+        out.extend(chunk_reply(p, limit))
+    return out, len(parts) > 1
+
+
 def chunk_reply(text, limit=MAX_REPLY_CHARS):
     """Split a long reply into Discord-sized messages at paragraph, then
     sentence, then word boundaries. Short replies pass through untouched."""
@@ -2599,10 +2624,15 @@ async def extract_and_save(user_id, display_name, exchanges, epoch, channel=None
                 if _forget_epoch.get(user_id, 0) != epoch:
                     _save_pending.discard(user_id)
                     return  # member asked to be forgotten while we were thinking
-                if facts or name:
+                _mood = diary.parse_mood(raw)
+
+                def _merge_mood(data, fl, name=None, origin=None, _m=_mood):
+                    diary.merge(data, fl, name=name, origin=origin)
+                    diary.apply_mood(data, _m)
+                if facts or name or _mood:
                     mem = await asyncio.to_thread(store.merge_reviewed, user_id,
                         expected_generation=generation, facts=tuple(facts), name=name,
-                        merge=diary.merge,
+                        merge=_merge_mood,
                         origin=((channel.id, channel.guild.id)
                                 if channel is not None and getattr(channel, 'guild', None) is not None
                                 else None))
@@ -3200,6 +3230,8 @@ async def on_message(message):
         return
     if await handle_diary_edit(message, content):
         return
+    if await handle_roast_opt(message, content):
+        return
 
     # "forget me": delete this member's diary file, no AI call needed
     if diary.wants_forget(content):
@@ -3440,7 +3472,7 @@ async def on_message(message):
         # history keeps her reply for context, bounded so long chunked answers
         # cannot eat the brain's input-token headroom; the full text already
         # lives in the channel for anyone to scroll back to
-        stored_reply = reply[:HISTORY_REPLY_CHARS] + (f" [sent a {gif_desc} gif]" if gif_desc else "")
+        stored_reply = reply.replace(SPLIT_MARK, " ")[:HISTORY_REPLY_CHARS] + (f" [sent a {gif_desc} gif]" if gif_desc else "")
         record_message(message.channel.id, BOT_NAME, None, stored_reply)
     finally:
         if lock_held is not None:
@@ -3449,7 +3481,7 @@ async def on_message(message):
     try:
         # long answers go out as sequential messages at natural boundaries;
         # the ping and the reaction stay on the first message only
-        chunks = chunk_reply(reply)
+        chunks, _rapid = split_double_text(reply)
         first = f"<@{message.author.id}> {chunks[0]}" if ping_requested else chunks[0]
         sent_first = await message.reply(
             first,
@@ -3460,6 +3492,12 @@ async def on_message(message):
         # confirm/cancel replying to it can be told apart from other pendings
         _actions.note_preview_sent(message.channel.id, getattr(sent_first, 'id', None))
         for extra_chunk in chunks[1:]:
+            if _rapid:
+                try:
+                    async with message.channel.typing():
+                        await asyncio.sleep(random.uniform(*SPLIT_DELAY))
+                except Exception:
+                    await asyncio.sleep(SPLIT_DELAY[0])
             await message.channel.send(extra_chunk)
         if gif_url:
             await message.channel.send(gif_url)  # Discord auto-embeds direct GIF links
@@ -3474,7 +3512,7 @@ async def on_message(message):
                 _last_gif_sent[message.channel.id] = (gif_char_key, time.monotonic())
             await try_reaction(message, reaction)
             # arm the continuation window only after the reply actually went out
-            _continuity.note_bot_reply(message.channel.id, user_id, reply)
+            _continuity.note_bot_reply(message.channel.id, user_id, reply.replace(SPLIT_MARK, " "))
             # her direct reply answers any pending help bid from this member here,
             # so the proactive loop never double-answers it at the next tick
             if _proactive is not None and message.channel.id in {c.id for c in _proactive_channels.values()}:
@@ -3520,6 +3558,73 @@ async def on_message(message):
         except Exception:
             pass
         maybe_schedule_extraction(user_id, speaker, content, message.channel)
+
+
+_roaster = None
+_roast_inflight = set()
+
+
+def _roast_channel(guild):
+    if presence_roast.CHANNEL_ID.isdigit():
+        return guild.get_channel(int(presence_roast.CHANNEL_ID))
+    for ch in getattr(guild, "text_channels", []):
+        if ch.name.lower().replace("\u2060", "") == presence_roast.CHANNEL_NAME:
+            return ch
+    return None
+
+
+@client.event
+async def on_presence_update(before, after):
+    """Rare spontaneous roast when a member launches a tracked game or plays a
+    late-night Spotify track. Inert unless PRESENCE_ROAST=1 and the Presence
+    Intent is on; never raises."""
+    global _roaster
+    try:
+        if not (presence_roast.ENABLED and PRESENCE_ENABLED) or getattr(after, "bot", False):
+            return
+        if ONLY_GUILD_ID and str(getattr(after.guild, "id", "")) != ONLY_GUILD_ID:
+            return
+        old = {getattr(a, "name", "") for a in (getattr(before, "activities", None) or ())}
+        acts = [a for a in (getattr(after, "activities", None) or ())]
+        fresh = [a for a in acts if getattr(a, "name", "") not in old]
+        if not fresh or getattr(after, "status", None) == discord.Status.offline:
+            return
+        spotify = next((getattr(a, "title", None) for a in fresh if isinstance(a, discord.Spotify)), None)
+        hit = presence_roast.classify([getattr(a, "name", "") for a in fresh], spotify)
+        if not hit or after.id in _roast_inflight:
+            return
+        if _roaster is None:
+            _roaster = presence_roast.Roaster()
+        if not _roaster.should_roast(after.id):
+            return
+        ch = _roast_channel(after.guild)
+        if ch is None:
+            return
+        _roast_inflight.add(after.id)
+        try:
+            line = presence_roast.clean_line(await call_text(
+                presence_roast.build_prompt(hit[0], after.display_name, hit[1])))
+            if line:
+                await ch.send(line, allowed_mentions=discord.AllowedMentions.none())
+        finally:
+            _roast_inflight.discard(after.id)
+    except Exception:
+        log.warning("presence roast failed", exc_info=True)
+
+
+async def handle_roast_opt(message, content):
+    """'kristy roast off|on': a member opts out of / back into presence roasts."""
+    m = presence_roast.OPT_RE.match(_addressed_text(content))
+    if not m or not getattr(message, "guild", None) or getattr(message.author, "bot", False):
+        return False
+    global _roaster
+    if _roaster is None:
+        _roaster = presence_roast.Roaster()
+    off = m.group(1).lower() in ("off", "band")
+    _roaster.set_opt(message.author.id, off)
+    await _alias_reply(message, "Theek hai, ab tumhe presence roast nahi karungi." if off
+                       else "Okay, roast phir se chalu, don't cry later.")
+    return True
 
 
 @client.event
