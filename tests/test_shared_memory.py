@@ -11,6 +11,9 @@ class SharedMemory(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         diary.MEMORY_DIR = pathlib.Path(self.tmp.name)
+        # these tests cover the strict same-channel mode (DIARY_SHARE_ALL=0)
+        _old = diary.SHARE_ALL; diary.SHARE_ALL = False
+        self.addCleanup(setattr, diary, 'SHARE_ALL', _old)
 
     def test_merge_records_provenance_and_load_preserves_it(self):
         d = diary.load(1)
