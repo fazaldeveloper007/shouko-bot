@@ -49,6 +49,7 @@ from persona import SYSTEM_PROMPT
 from gifs import GIFS, CHARACTER_GIFS
 import diary
 import presence_roast
+import chaos
 from voice_live.member_store import MemberStore
 import aliases
 import retrying
@@ -3050,6 +3051,7 @@ async def on_ready():
         _schedule_worker.start()
         _proactive_start()
     _restore_pending_once()
+    schedule_nick_reverts()
     if client.music:
         await client.music.ready()
 
@@ -3133,6 +3135,10 @@ async def on_message(message):
     if content:
         stored = f"{reply_hint(message)} {stored_text(message, content)}".strip()[:300]
         record_message(message.channel.id, message.author.display_name, message.author.id, stored)
+        try:
+            poll_watch(message, content)
+        except Exception:
+            log.warning("poll watch failed", exc_info=True)
 
     # Announce confirm/cancel works with plain words, addressed or not; the
     # handler consumes only a real pending-preview match, else returns False
@@ -3231,6 +3237,8 @@ async def on_message(message):
     if await handle_diary_edit(message, content):
         return
     if await handle_roast_opt(message, content):
+        return
+    if await handle_chaos(message, content):
         return
 
     # "forget me": delete this member's diary file, no AI call needed
@@ -3625,6 +3633,229 @@ async def handle_roast_opt(message, content):
     await _alias_reply(message, "Theek hai, ab tumhe presence roast nahi karungi." if off
                        else "Okay, roast phir se chalu, don't cry later.")
     return True
+
+
+
+# ---------------- chaos: nickname pranks, polls, VC drop-in (all env-gated, off by default) ----------------
+_nick_store = None
+_poll_gate = chaos.PollGate()
+_recent_chat = {}      # channel id -> [(author id, text, ts)]
+_poll_busy = set()
+_vc_last = {}
+
+
+def _nicks():
+    global _nick_store
+    if _nick_store is None:
+        _nick_store = chaos.NickStore()
+    return _nick_store
+
+
+async def _nick_revert(guild_id, uid, delay=0):
+    """Put the nickname back (only if it is still the prank name). Always clears the pending record."""
+    try:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        rec = _nicks().data["pending"].get(f"{guild_id}:{uid}")
+        if not rec:
+            return
+        guild = client.get_guild(guild_id)
+        member = guild.get_member(uid) if guild else None
+        if member is not None and member.nick == rec.get("new"):
+            try:
+                await member.edit(nick=rec.get("orig"), reason="Kristy prank auto-revert")
+            except Exception:
+                log.warning("nick revert failed for %s", uid, exc_info=True)
+                return  # keep the record so the next start retries
+        _nicks().finish(guild_id, uid)
+    except Exception:
+        log.warning("nick revert crashed", exc_info=True)
+
+
+def schedule_nick_reverts():
+    """On start: revert overdue pranks now, schedule the rest."""
+    try:
+        for key, rec in list(_nicks().data["pending"].items()):
+            gid, uid = (int(x) for x in key.split(":"))
+            asyncio.ensure_future(_nick_revert(gid, uid, max(0, rec["revert_at"] - time.time())))
+    except Exception:
+        log.warning("could not schedule nick reverts", exc_info=True)
+
+
+async def _handle_nick(message, parsed):
+    store = _nicks()
+    kind, val = parsed
+    if kind == "opt":
+        store.set_opt(message.author.id, val)
+        if not val and store.is_pending(message.guild.id, message.author.id):
+            await _nick_revert(message.guild.id, message.author.id)
+        await _alias_reply(message, "Okay, tu ab nickname prank me hai. 10 min me wapas ho jayega." if val
+                           else "Theek hai, ab tere nickname ko haath nahi lagaungi.")
+        return True
+    targets = [m for m in message.mentions if not getattr(m, "bot", False)]
+    if len(targets) != 1:
+        await _alias_reply(message, "Ek hi banda mention kar.")
+        return True
+    target = targets[0]
+    guild = message.guild
+    me = guild.me
+    reason = chaos.nick_block_reason(
+        target_is_bot=bool(getattr(target, "bot", False)),
+        target_is_owner=(target.id == guild.owner_id or (OWNER_ID and str(target.id) == OWNER_ID)),
+        requester_is_target=target.id == message.author.id,
+        opted_in=store.opted_in(target.id),
+        has_perm=bool(me and me.guild_permissions.manage_nicknames),
+        hierarchy_ok=bool(me and target.top_role < me.top_role),
+        cooldown_left=store.cooldown_left(target.id),
+        pending=store.is_pending(guild.id, target.id),
+        daily_used=store.daily_used())
+    if reason:
+        await _alias_reply(message, reason)
+        return True
+    new = val
+    try:
+        original = target.nick
+        await target.edit(nick=new, reason="Kristy prank (opt-in member, auto-reverts)")
+    except Exception:
+        log.warning("nick prank failed", exc_info=True)
+        await _alias_reply(message, "Nickname change fail ho gaya, kuch hua nahi.")
+        return True
+    store.start(guild.id, target.id, original, new)
+    asyncio.ensure_future(_nick_revert(guild.id, target.id, chaos.NICK_REVERT_SECONDS))
+    await _alias_reply(message, f"Done, {chaos.NICK_REVERT_SECONDS // 60} min ke liye **{new}** \U0001f60f")
+    return True
+
+
+async def _send_poll(channel, question, options):
+    poll = discord.Poll(question=question, duration=_dt.timedelta(hours=chaos.POLL_HOURS))
+    for o in options:
+        poll.add_answer(text=o)
+    await channel.send(poll=poll, allowed_mentions=discord.AllowedMentions.none())
+
+
+def _can_poll(channel):
+    me = getattr(channel.guild, "me", None)
+    perms = channel.permissions_for(me) if me else None
+    return bool(perms and perms.send_messages and getattr(perms, "send_polls", False))
+
+
+async def _handle_poll_cmd(message, text):
+    parsed = chaos.parse_poll_cmd(text)
+    if not parsed:
+        await _alias_reply(message, "Aise likh: poll sawaal | option1 | option2 (2 se 4 options).")
+        return True
+    if not _can_poll(message.channel):
+        await _alias_reply(message, "Mujhe yahan Send Polls permission nahi hai.")
+        return True
+    if not _poll_gate.manual_ok(message.author.id):
+        await _alias_reply(message, "Poll thoda ruk ke, abhi hi banaya tha.")
+        return True
+    try:
+        await _send_poll(message.channel, *parsed)
+    except Exception:
+        log.warning("poll failed", exc_info=True)
+        await _alias_reply(message, "Poll nahi ban paya.")
+    return True
+
+
+async def _poll_instigate(channel, convo):
+    try:
+        parsed = chaos.parse_poll_json(await call_text(chaos.poll_prompt(convo)))
+        if parsed:
+            await _send_poll(channel, *parsed)
+    except Exception:
+        log.warning("auto poll failed", exc_info=True)
+    finally:
+        _poll_busy.discard(channel.id)
+
+
+def poll_watch(message, content):
+    """Called for every human line; maybe drops a native poll when two members are arguing."""
+    if not chaos.poll_auto_enabled() or message.channel.id in _poll_busy or not content:
+        return
+    buf = _recent_chat.setdefault(message.channel.id, [])
+    buf.append((message.author.id, content[:200], time.time()))
+    del buf[:-12]
+    if not chaos.looks_like_debate(buf) or not _can_poll(message.channel):
+        return
+    if not _poll_gate.auto_ok(message.channel.id):
+        return
+    _poll_busy.add(message.channel.id)
+    convo = "\n".join(f"{a % 1000}: {t}" for a, t, _ in buf[-8:])  # anonymous speaker tags, no mentions
+    asyncio.ensure_future(_poll_instigate(message.channel, convo))
+
+
+async def _handle_vc(message):
+    guild = message.guild
+    voice = getattr(message.author, "voice", None)
+    ch = getattr(voice, "channel", None)
+    if ch is None:
+        await _alias_reply(message, "Pehle khud VC me aa, phir bulana.")
+        return True
+    missing = chaos.vc_deps_missing()
+    if missing:
+        await _alias_reply(message, "VC ke liye abhi ye install nahi hai: " + ", ".join(missing))
+        return True
+    me = guild.me
+    perms = ch.permissions_for(me) if me else None
+    if not (perms and perms.connect and perms.speak):
+        await _alias_reply(message, "Mujhe us VC me Connect aur Speak permission chahiye.")
+        return True
+    if guild.voice_client is not None or (client.music and getattr(getattr(client.music, "manager", None), "players", {}).get(guild.id)):
+        await _alias_reply(message, "Main already VC me busy hoon (music?), baad me.")
+        return True
+    if time.time() - _vc_last.get(guild.id, 0) < chaos.VC_COOLDOWN:
+        await _alias_reply(message, "Abhi abhi aayi thi, 5 min ruk.")
+        return True
+    _vc_last[guild.id] = time.time()
+    line = chaos.clean_vc_line(await call_text(chaos.vc_prompt(message.author.display_name)))
+    if not line:
+        await _alias_reply(message, "Kuch bolne ko mila nahi.")
+        return True
+    import tempfile
+    import edge_tts
+    path = None
+    vc = None
+    try:
+        fd, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd)
+        await asyncio.wait_for(edge_tts.Communicate(line, chaos.VC_VOICE).save(path), 20)
+        vc = await asyncio.wait_for(ch.connect(timeout=15, reconnect=False), 25)
+        done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        vc.play(discord.FFmpegPCMAudio(path), after=lambda e: loop.call_soon_threadsafe(done.set))
+        await asyncio.wait_for(done.wait(), 30)
+    except Exception:
+        log.warning("vc drop-in failed", exc_info=True)
+        await _alias_reply(message, "VC drop-in nahi ho paya, kuch toot gaya.")
+    finally:
+        if vc is not None:
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                log.warning("vc disconnect failed", exc_info=True)
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return True
+
+
+async def handle_chaos(message, content):
+    """'kristy nick on|off', 'kristy nick @user [preset]', 'kristy poll Q | a | b', 'kristy vc dropin'."""
+    if not getattr(message, "guild", None) or getattr(message.author, "bot", False):
+        return False
+    text = _addressed_text(content)
+    if chaos.nick_enabled():
+        parsed = chaos.parse_nick_cmd(text)
+        if parsed:
+            return await _handle_nick(message, parsed)
+    if chaos.polls_enabled() and chaos.POLL_CMD_RE.match(text):
+        return await _handle_poll_cmd(message, text)
+    if chaos.vc_enabled() and chaos.VC_CMD_RE.match(text):
+        return await _handle_vc(message)
+    return False
 
 
 @client.event
