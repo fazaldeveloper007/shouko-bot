@@ -61,7 +61,7 @@ _TZ_FALLBACK_OFFSETS = {
 }
 
 from gifs import GIFS
-from birthdays import BIRTHDAYS, BIRTHDAY_EMOJI, BIRTHDAY_LINES, BIRTHDAY_LOCAL_ART
+from birthdays import BIRTHDAYS, BIRTHDAY_EMOJI, BIRTHDAY_LINES, BIRTHDAY_LOCAL_ART, BIRTHDAY_EXTRA
 import random
 import retrying
 
@@ -720,6 +720,8 @@ async def morning_loop():
 def _birthday_text(name, emoji, line):
     head = f"# HAPPY BIRTHDAY {name.upper()}" + (f" {emoji}" if emoji else "")
     text = head + "\n\n" + f'"{line}"'
+    if BIRTHDAY_EXTRA.get(name):
+        text += "\n\n" + BIRTHDAY_EXTRA[name]
     if BIRTHDAY_PING:
         text = "@everyone\n" + text
     return text
