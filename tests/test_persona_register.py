@@ -11,6 +11,7 @@ class Register(unittest.TestCase):
         self.assertIn("ONLY for someone who is bothering you on purpose", p)
         self.assertNotIn("bratty", p)
         self.assertNotIn("cheeky", p)
+        self.assertIn("Long answers", p)
         for kept in ("Bite threats", "Missing people", "|||", "rishta", "Never pressure someone"):
             self.assertIn(kept, p)
 
