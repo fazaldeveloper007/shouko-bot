@@ -604,7 +604,7 @@ async def groq_session():
 # Diary extraction cadence (free-tier friendly): at most one extra AI call per
 # member every EXTRACT_EVERY addressed messages, or sooner when a message looks
 # like it contains personal info, but never more often than the cooldowns.
-EXTRACT_EVERY = 6          # addressed messages per member between routine extractions
+EXTRACT_EVERY = 4          # addressed messages per member between routine extractions
 EXTRACT_MEMBER_GAP = 90    # seconds: min gap between extractions for one member
 EXTRACT_GLOBAL_GAP = 15    # seconds: min gap between any two extractions
 SAVE_RETRY_DELAY = 45      # seconds before retrying a failed explicit save
@@ -2136,12 +2136,80 @@ def should_respond(message):
         return True
     return False
 
-def shared_memory_block(message, user_id, load=diary.load):
-    """Prompt block with other mentioned members' remembered facts.
+_recent_texts = {}   # (channel id, author id) -> (normalized text, monotonic time)
+REPEAT_WINDOW = 60.0
 
-    Safe first version: only facts recorded in this EXACT channel (threads have
-    their own ids) of this guild, so nothing crosses channel, thread, voice or
-    guild boundaries. Never raises; any doubt means no shared facts.
+
+def _is_repeat_message(message, content, now=None):
+    """True when this author already sent the identical text in this channel in
+    the last REPEAT_WINDOW seconds (and we responded to it). Records the text
+    otherwise. Never raises; any doubt means not a repeat."""
+    try:
+        now = now if now is not None else time.monotonic()
+        key = (message.channel.id, message.author.id)
+        norm = re.sub(r"\s+", " ", (content or "").casefold()).strip()
+        if len(norm) < 8:
+            return False
+        prev = _recent_texts.get(key)
+        _recent_texts[key] = (norm, now)
+        if len(_recent_texts) > 500:
+            for k in [k for k, v in _recent_texts.items() if now - v[1] > REPEAT_WINDOW][:250]:
+                _recent_texts.pop(k, None)
+        return bool(prev and prev[0] == norm and now - prev[1] <= REPEAT_WINDOW)
+    except Exception:
+        return False
+
+
+def named_members(message, exclude_id=None, limit=3):
+    """Members the speaker refers to by NAME (display name, username or a taught
+    alias) rather than by @mention -> [(id, display_name)]. Whole-word, case
+    insensitive; names under 4 letters only count as taught aliases. Never raises."""
+    out = []
+    try:
+        guild = getattr(message, 'guild', None)
+        text = (getattr(message, 'content', '') or '').casefold()
+        if guild is None or not text:
+            return out
+        seen = {exclude_id}
+        seen.update(getattr(m, 'id', None) for m in (getattr(message, 'mentions', None) or []))
+        words = re.findall(r"[\w']+", text)
+        grams = {" ".join(words[i:i + n]) for n in (1, 2, 3) for i in range(len(words) - n + 1)}
+        for g in grams:
+            try:
+                uid = aliases.resolve(guild.id, g)
+            except Exception:
+                uid = None
+            if isinstance(uid, int) and uid not in seen:
+                mem = guild.get_member(uid)
+                if mem is not None and not getattr(mem, 'bot', False):
+                    seen.add(uid)
+                    out.append((uid, getattr(mem, 'display_name', '') or 'member'))
+        for mem in list(getattr(guild, 'members', None) or []):
+            mid = getattr(mem, 'id', None)
+            if mid in seen or getattr(mem, 'bot', False) or not isinstance(mid, int):
+                continue
+            for nm in {getattr(mem, 'display_name', ''), getattr(mem, 'name', ''), getattr(mem, 'global_name', '')}:
+                cf = (nm or '').casefold().strip()
+                if len(cf) >= 4 and re.search(r"(?<![\w])" + re.escape(cf) + r"(?![\w])", text):
+                    seen.add(mid)
+                    out.append((mid, getattr(mem, 'display_name', '') or nm))
+                    break
+            if len(out) >= limit:
+                break
+    except Exception:
+        log.warning("named member lookup failed", exc_info=True)
+    return out[:limit]
+
+
+ASK_ABOUT_HINT = ("\n\nIf the speaker is asking about one of the people above, answer from these notes in your "
+                  "own words. If the notes do not cover the question, say you do not remember instead of "
+                  "guessing.")
+
+
+def shared_memory_block(message, user_id, load=diary.load):
+    """Prompt block with other members' remembered facts (members @mentioned or
+    named in the message). Which facts are visible follows diary.shared_block
+    (owner policy DIARY_SHARE_ALL). Never raises; any doubt means no shared facts.
     """
     try:
         gid = getattr(getattr(message, 'guild', None), 'id', None)
@@ -2149,14 +2217,18 @@ def shared_memory_block(message, user_id, load=diary.load):
         if not isinstance(gid, int) or not isinstance(cid, int):
             return ""
         blocks = []
+        people = []
         for m in list(getattr(message, 'mentions', None) or [])[:5]:
             mid = getattr(m, 'id', None)
             if not isinstance(mid, int) or mid == user_id or getattr(m, 'bot', False):
                 continue
-            blk = diary.shared_block(load(mid), getattr(m, 'display_name', ''), gid, cid)
+            people.append((mid, getattr(m, 'display_name', '')))
+        people += [p for p in named_members(message, exclude_id=user_id) if p[0] not in {x[0] for x in people}]
+        for mid, name in people[:6]:
+            blk = diary.shared_block(load(mid), name, gid, cid)
             if blk:
                 blocks.append(blk)
-        return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+        return ("\n\n" + "\n\n".join(blocks) + ASK_ABOUT_HINT) if blocks else ""
     except Exception:
         return ""
 
@@ -2688,7 +2760,8 @@ def maybe_schedule_extraction(user_id, display_name, text, channel=None):
         if diary.looks_like_save_request(text):
             _save_pending.add(user_id)
         explicit = user_id in _save_pending
-        due = explicit or diary.looks_like_self_info(text) or _since_extract[user_id] >= EXTRACT_EVERY
+        due = (explicit or diary.looks_like_self_info(text) or _since_extract[user_id] >= EXTRACT_EVERY
+               or bool(_mention_ctx.get(user_id)))  # talking about another member: capture it soon
         if not due or _extract_busy:
             return
         if not explicit and now - _last_extract.get(user_id, -1e9) < EXTRACT_MEMBER_GAP:
@@ -3181,9 +3254,18 @@ async def on_message(message):
                                      mentions_other=bool(message.mentions),
                                      has_reference=message.reference is not None):
         pass  # the pending answer from the member she just asked: reply normally
+    elif _continuity.is_weak_continuation(message.channel.id, message.author.id, content,
+                                          mentions_other=bool(message.mentions),
+                                          has_reference=message.reference is not None):
+        pass  # same member keeps talking to her right after her reply: no reply-mode needed
     else:
         # Not addressed to her - and interleaved chat voids pending windows.
         _continuity.note_interruption(message.channel.id)
+        return
+
+    # The same member sending the same text again within a minute (reply-mode
+    # resend, double tap) gets ONE answer: the repeat is dropped.
+    if _is_repeat_message(message, content):
         return
 
     # latency instrumentation: one log line per reply, no behavior change
@@ -3561,6 +3643,8 @@ async def on_message(message):
                 if (isinstance(getattr(mm, 'id', None), int) and mm.id != user_id
                         and not getattr(mm, 'bot', False)):
                     ctx[mm.id] = getattr(mm, 'display_name', '') or 'member'
+            for nid, nname in named_members(message, exclude_id=user_id):
+                ctx[nid] = nname
             while len(ctx) > 5:
                 ctx.pop(next(iter(ctx)))
         except Exception:
