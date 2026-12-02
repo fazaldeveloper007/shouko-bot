@@ -43,6 +43,20 @@ WINDOW_MINUTES = float(os.getenv("CONTINUITY_MINUTES", "4"))
 _QUESTION_TAIL_RE = re.compile(r"[?？][^?？]{0,40}$")
 
 
+# A message that plainly talks TO her (second person, or a question) shortly
+# after her reply continues that chat even when it ends in "!" or ".".
+WEAK_WINDOW_SECONDS = float(os.getenv("CONTINUITY_WEAK_SECONDS", "90"))
+_DIRECTED_RE = re.compile(
+    r"(\b(tum|tu|tumhe|tujhe|tumhara|tumhari|tera|teri|aap|aapko|aapka|aapki|you|your|u|ur)\b"
+    r"|[?\uff1f]\s*$|\b(kaise|kyun|kyu|kya|kaun|kab|why|how|what)\b)", re.I)
+
+
+def looks_directed(text):
+    """Cheap, no-AI check that a message talks to the bot: second person or a question."""
+    t = (text or "").strip()
+    return bool(t) and len(t) <= 400 and bool(_DIRECTED_RE.search(t))
+
+
 class Continuity:
     """Per-(channel, member) pending-answer windows. In-memory only."""
 
@@ -52,12 +66,14 @@ class Continuity:
                         else WINDOW_MINUTES) * 60.0
         self._enabled = ENABLED if enabled is None else enabled
         self._expires = {}  # (channel_id, user_id) -> monotonic deadline
+        self._weak = {}     # (channel_id, user_id) -> monotonic deadline, short "keep talking" window
 
     def _clear_channel(self, channel_id, keep_user=None):
-        for cid, uid in [k for k in self._expires if k[0] == channel_id]:
-            if keep_user is not None and uid == keep_user:
-                continue
-            del self._expires[(cid, uid)]
+        for store in (self._expires, self._weak):
+            for cid, uid in [k for k in store if k[0] == channel_id]:
+                if keep_user is not None and uid == keep_user:
+                    continue
+                del store[(cid, uid)]
 
     def note_bot_reply(self, channel_id, user_id, reply_text):
         """Her conversational reply went out. Arm a window for that member
@@ -68,6 +84,22 @@ class Continuity:
         self._clear_channel(channel_id)
         if reply_text and _QUESTION_TAIL_RE.search(reply_text.rstrip()):
             self._expires[(channel_id, user_id)] = self._clock() + self._window
+        elif WEAK_WINDOW_SECONDS > 0:
+            self._weak[(channel_id, user_id)] = self._clock() + WEAK_WINDOW_SECONDS
+
+    def is_weak_continuation(self, channel_id, user_id, text, mentions_other=False,
+                             has_reference=False):
+        """True, once, for a message that talks to her within WEAK_WINDOW_SECONDS
+        of her reply to this same member with nobody else speaking in between
+        (any other human message clears the window). Mentions of others and
+        native replies elsewhere always win over the window."""
+        if not self._enabled or mentions_other or has_reference:
+            return False
+        deadline = self._weak.get((channel_id, user_id))
+        if deadline is None:
+            return False
+        del self._weak[(channel_id, user_id)]  # consumed either way
+        return self._clock() <= deadline and looks_directed(text)
 
     def note_direct_trigger(self, channel_id, user_id):
         """A message triggered her directly. Any prior window for other
