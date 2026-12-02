@@ -390,3 +390,10 @@ BIRTHDAY_LINES = {
 BIRTHDAY_LOCAL_ART = {
     'Neuvillette': 'assets/birthdays/Neuvillette.jpg',
 }
+
+
+# One-off extra line appended under a character's wish (the owner's request,
+# WhatsApp 2026-12-02 22:37: Nilou is called "Scammer" in the server).
+BIRTHDAY_EXTRA = {
+    'Nilou': 'Aur haan, hamari favourite **Scammer** \U0001f602',
+}
