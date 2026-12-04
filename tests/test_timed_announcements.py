@@ -123,3 +123,22 @@ class CodesApiSourceTests(unittest.TestCase):
     def test_default_source_is_not_game8(self):
         import announcements as a
         self.assertNotEqual(a.CODES_SOURCE, "game8")
+
+
+class ForcedCodesTests(unittest.TestCase):
+    def test_forced_once(self):
+        import os
+        import announcements as a
+        old_state, old_save = a._state, a.save_state
+        a.save_state = lambda: None
+        a._state = {"seen_codes": ["AAAAAAAAAA", "BBBBBBBBBB"], "expired_codes": [], "forced_codes_done": []}
+        os.environ["ANNOUNCE_FORCE_CODES"] = "BBBBBBBBBB,bad!"
+        try:
+            self.assertEqual(a.apply_forced_codes(), ["BBBBBBBBBB"])
+            self.assertEqual(a._state["seen_codes"], ["AAAAAAAAAA"])
+            a._state["seen_codes"].append("BBBBBBBBBB")
+            self.assertEqual(a.apply_forced_codes(), [])
+            self.assertIn("BBBBBBBBBB", a._state["seen_codes"])
+        finally:
+            os.environ.pop("ANNOUNCE_FORCE_CODES", None)
+            a._state, a.save_state = old_state, old_save
