@@ -103,3 +103,23 @@ class TimedAnnouncements(unittest.IsolatedAsyncioTestCase):
         out=await self.a.maybe_execute(self.m,'[[do:announce]]')
         self.assertIn('25 November',out)
         self.assertIsNotNone(next(iter(self.a.pending.values()))['due'])
+
+
+class CodesApiSourceTests(unittest.TestCase):
+    def test_parse_codes_api(self):
+        import announcements as a
+        data = {"codes": [
+            {"code": "PJ2KEBRAYSRM", "status": "OK", "rewards": "Primogem*60;Adventurer's Experience*5"},
+            {"code": "OLDCODE12345", "status": "Not OK", "rewards": ""},
+            {"code": "bad code!", "status": "OK"}, "junk"]}
+        active, expired = a.parse_codes_api(data)
+        self.assertEqual([c["code"] for c in active], ["PJ2KEBRAYSRM"])
+        self.assertEqual(active[0]["rewards"], ["Primogem x60", "Adventurer's Experience x5"])
+        self.assertIsNone(active[0]["date_added"])
+        self.assertEqual(expired, ["OLDCODE12345"])
+        self.assertIsNone(a.parse_codes_api({"nope": 1}))
+        self.assertIsNone(a.parse_codes_api(None))
+
+    def test_default_source_is_not_game8(self):
+        import announcements as a
+        self.assertNotEqual(a.CODES_SOURCE, "game8")
