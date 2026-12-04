@@ -2800,7 +2800,7 @@ async def think_groq(channel_id, diary_block="", extra_system=""):
     payload = {
         "model": GROQ_MODEL,
         "messages": messages,
-        "max_tokens": 500,
+        "max_tokens": 1800 if _actions.layout_note(channel_id) else 500,
         "temperature": 0.9,
     }
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
@@ -2839,7 +2839,7 @@ async def think_gemini(channel_id, diary_block="", image_parts=None, extra_syste
         # thinkingLevel "low" is valid on gemini-3.8-flash, 3.6-flash and the
         # 3.5 flash-lite models; "minimal" errors on 3.8-flash, and
         # gemini_generate() drops the field entirely if a model rejects it.
-        "generationConfig": {"maxOutputTokens": 2048, "thinkingConfig": {"thinkingLevel": "low"}, "temperature": 0.9},
+        "generationConfig": {"maxOutputTokens": 4096 if _actions.layout_note(channel_id) else 2048, "thinkingConfig": {"thinkingLevel": "low"}, "temperature": 0.9},
     }
     data = await gemini_generate(payload, validate=retrying.generation_validator("Gemini", usable_generation))
     try:
