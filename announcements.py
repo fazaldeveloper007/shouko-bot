@@ -919,6 +919,22 @@ def _codes_seed_floor():
 def _source_label():
     return "game8 community page" if CODES_SOURCE == "game8" else "community code list"
 
+def apply_forced_codes():
+    """ANNOUNCE_FORCE_CODES=A,B: un-see these codes ONCE so the normal path can
+    post them (fixes codes a source switch swallowed). Each code is forced at
+    most once; nothing else changes. Returns the codes released."""
+    want = [c.strip() for c in os.getenv("ANNOUNCE_FORCE_CODES", "").split(",") if c.strip()]
+    done = set(_state.get("forced_codes_done") or [])
+    todo = [c for c in want if c not in done and re.fullmatch(r"[A-Za-z0-9]{6,30}", c)]
+    if not todo:
+        return []
+    _state["seen_codes"] = sorted(set(_state["seen_codes"]) - set(todo))
+    _state["expired_codes"] = sorted(set(_state["expired_codes"]) - set(todo))
+    _state["forced_codes_done"] = sorted(done | set(todo))
+    save_state()
+    log.info("announcements: released %d forced code(s) for posting", len(todo))
+    return todo
+
 async def migrate_codes_source():
     """Switching source must never repost old codes: silently mark everything
     the new source lists as seen, once."""
@@ -1171,6 +1187,7 @@ async def watch_loop():
     else:
         await seed_feeds()      # migration for pre-feeds-seed states: silent, no-op when already done
         await migrate_codes_source()
+    apply_forced_codes()
     while True:
         try:
             await check_codes()
