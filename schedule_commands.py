@@ -467,7 +467,9 @@ class Commands:
             m=pattern.search(rest)
             if m:time_part=convert(m) if convert else m[0].strip();break
         if time_part is None:
-            await self.clarify(message);return True
+            # 'wahi kardo' / 'same karo' as a reply with no time is ordinary chat
+            # (e.g. confirming a plan), not a repeat-reminder request.
+            return False
         try:
             ref=await self.referenced(message)
             if ref is None or getattr(getattr(ref,'channel',None),'id',None)!=message.channel.id:
