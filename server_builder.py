@@ -97,6 +97,29 @@ CAPABILITY = (
 )
 
 
+_MARKER_RE = re.compile(r"^\s*\[\[\s*do\s*:\s*server\s+plan\s*\]\]\s*(?:```(?:json)?)?\s*", re.I)
+
+
+def extract_plan_json(reply):
+    """Text of the first complete JSON object right after the plan marker.
+    Tolerates a code fence, and chatter before/after the JSON (the model often
+    adds a closing line). Returns None when the object is missing or cut off."""
+    m = _MARKER_RE.match(reply or '')
+    if not m:
+        return None
+    rest = reply[m.end():]
+    start = rest.find('{')
+    if start < 0 or rest[:start].strip(' \n\t`') not in ('', 'json'):
+        return None
+    try:
+        obj, end = json.JSONDecoder().raw_decode(rest[start:])
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return rest[start:start + end]
+
+
 def _fp(parts):
     return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
@@ -229,8 +252,9 @@ class Builder:
     # ---- plan ------------------------------------------------------------
     def plan(self, message, reply):
         """Return preview text for a plan marker, or None if not a plan."""
-        m = PLAN_RE.match(reply or '')
-        if not m:
+        raw_json = extract_plan_json(reply)
+        m = PLAN_RE.match(reply or '') if raw_json is None else None
+        if raw_json is None and not m:
             if re.match(r"\s*\[\[\s*do\s*:\s*server\b", reply or '', re.I):
                 # cut-off or malformed output: never show raw JSON, never apply
                 return 'plan poora nahi aaya ya galat format mein tha. Kuch change nahi hua; chhota plan phir se bolo.'
@@ -240,10 +264,11 @@ class Builder:
             return 'server plan sirf server channel mein ho sakta hai.'
         if not self.is_owner(message):
             return 'server ke changes sirf is server ka actual owner kara sakta hai. Kuch change nahi hua.'
-        if len(m.group(1)) > MAX_JSON:
+        plan_text = raw_json if raw_json is not None else m.group(1)
+        if len(plan_text) > MAX_JSON:
             return 'plan bahut bada hai; chhote hisson mein bata do. Kuch change nahi hua.'
         try:
-            data = json.loads(m.group(1))
+            data = json.loads(plan_text)
             ops = data['ops']
             if not isinstance(ops, list) or not ops:
                 raise ValueError('plan mein koi step nahi hai')
