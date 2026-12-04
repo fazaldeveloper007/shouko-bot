@@ -107,6 +107,11 @@ STATE_BAK = STATE_PATH + ".bak"
 STATE_MARKER = STATE_PATH + ".marker"
 
 GAME8_CODES_URL = "https://game8.co/games/Genshin-Impact/archives/304759"
+# Default code source: community API (JSON, fast). game8 is opt-in only
+# (ANNOUNCE_CODES_SOURCE=game8) and is never fetched otherwise.
+CODES_API_URL = "https://hoyo-codes.seria.moe/codes"
+CODES_SOURCE = os.getenv("ANNOUNCE_CODES_SOURCE", "api").strip().lower()
+CODES_API_TIMEOUT = 10
 REDEEM_URL = "https://genshin.hoyoverse.com/en/gift?code="
 NEWS_LIST_URL = "https://bbs-api-os.hoyolab.com/community/post/wapi/getNewsList"
 POST_FULL_URL = "https://bbs-api-os.hoyolab.com/community/post/wapi/getPostFull"
@@ -499,7 +504,7 @@ def render_special_codes(items):
     ]
     return "\n".join(parts)
 
-COMMUNITY_FOOTER = "\n\n*- listed by game8 community page, redeem to confirm*"
+COMMUNITY_FOOTER = "\n\n*- listed by community code list, redeem to confirm*"
 
 def render_event(name, summary, duration, post_id):
     # Official subjects can run to full sentences; keep the post well under
@@ -871,6 +876,65 @@ async def birthday_loop():
 # Codes + events loop
 # --------------------------------------------------------------------------
 
+def parse_codes_api(data):
+    """hoyo-codes JSON -> (active, expired) in the same shape as parse_game8,
+    or None on structural failure. The API has no 'date added', so freshness
+    for these codes is baseline-relative (first seen after the silent seed)."""
+    if not isinstance(data, dict) or not isinstance(data.get("codes"), list):
+        return None
+    active, expired = [], []
+    for it in data["codes"]:
+        if not isinstance(it, dict):
+            continue
+        code = str(it.get("code") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{6,30}", code):
+            continue
+        if str(it.get("status", "")).upper() != "OK":
+            expired.append(code)
+            continue
+        rewards = []
+        for part in str(it.get("rewards") or "").split(";"):
+            m = re.match(r"\s*(.+?)\s*\*\s*([\d,]+)\s*$", part)
+            if m:
+                rewards.append(f"{m.group(1)} x{m.group(2)}")
+        active.append({"code": code, "rewards": rewards, "date_added": None,
+                       "special": False, "program": None})
+    return active, expired
+
+async def fetch_code_list():
+    """(active, expired) from the configured source, or None on any failure."""
+    if CODES_SOURCE == "game8":
+        html = await fetch_text(GAME8_CODES_URL)
+        return parse_game8(html) if html else None
+    try:
+        d = await fetch_json(CODES_API_URL, params={"game": "genshin"})
+    except Exception as e:
+        log.warning("announcements: codes API fetch failed: %s", e)
+        return None
+    return parse_codes_api(d)
+
+def _codes_seed_floor():
+    return SEED_MIN_CODES if CODES_SOURCE == "game8" else 3
+
+def _source_label():
+    return "game8 community page" if CODES_SOURCE == "game8" else "community code list"
+
+async def migrate_codes_source():
+    """Switching source must never repost old codes: silently mark everything
+    the new source lists as seen, once."""
+    if not _state.get("seeded") or _state.get("codes_source") == CODES_SOURCE:
+        return
+    parsed = await fetch_code_list()
+    if not parsed or len(parsed[0]) + len(parsed[1]) < _codes_seed_floor():
+        log.warning("announcements: codes source migration deferred (source unavailable)")
+        return
+    active, expired = parsed
+    _state["seen_codes"] = sorted(set(_state["seen_codes"]) | {c["code"] for c in active})
+    _state["expired_codes"] = sorted(set(_state["expired_codes"]) | set(expired))
+    _state["codes_source"] = CODES_SOURCE
+    save_state()
+    log.info("announcements: codes source set to %s, %d codes marked seen silently", CODES_SOURCE, len(active))
+
 def _parse_date_added(s, today):
     """game8 'M/D' -> date (this or last year, whichever is not future)."""
     m = re.match(r"(\d{1,2})/(\d{1,2})", s or "")
@@ -888,16 +952,12 @@ def _parse_date_added(s, today):
 
 async def seed_baseline():
     """One-time silent seed: record every code game8 lists, post nothing."""
-    html = await fetch_text(GAME8_CODES_URL)
-    if not html:
-        log.error("announcements: baseline fetch failed; codes posting stays disabled")
-        return False
-    parsed = parse_game8(html)
+    parsed = await fetch_code_list()
     if not parsed:
-        log.error("announcements: baseline parse failed (page layout changed?); codes posting stays disabled")
+        log.error("announcements: baseline fetch/parse failed; codes posting stays disabled")
         return False
     active, expired = parsed
-    if len(active) + len(expired) < SEED_MIN_CODES:
+    if len(active) + len(expired) < _codes_seed_floor():
         log.error("announcements: baseline seed too small (%d codes); refusing to trust it",
                   len(active) + len(expired))
         return False
@@ -905,6 +965,7 @@ async def seed_baseline():
     _state["expired_codes"] = sorted(set(expired))
     await seed_feeds()
     _state["seeded"] = True
+    _state["codes_source"] = CODES_SOURCE
     save_state()
     log.info("announcements: silent baseline seeded (%d active codes, %d expired, %d events, %d posts)",
              len(active), len(expired), len(_state["seen_events"]), len(_state["seen_posts"]))
@@ -937,12 +998,13 @@ async def seed_feeds():
 async def check_codes():
     if CODES_MODE == "off":
         return
-    html = await fetch_text(GAME8_CODES_URL)
-    if not html:
-        return
-    parsed = parse_game8(html)
+    if _state.get("codes_source") != CODES_SOURCE:
+        await migrate_codes_source()
+        if _state.get("codes_source") != CODES_SOURCE:
+            return
+    parsed = await fetch_code_list()
     if not parsed:
-        log.warning("announcements: game8 parse failed this cycle; skipping (state untouched)")
+        log.warning("announcements: codes source failed this cycle; skipping (state untouched)")
         return
     active, expired_now = parsed
     active_map = {c["code"]: c for c in active}
@@ -996,6 +1058,10 @@ async def check_codes():
                 continue
             added = _parse_date_added(item["date_added"], today)
             fresh = added is not None and (today - added).days <= COMMUNITY_FRESH_DAYS
+            if item["date_added"] is None and CODES_SOURCE != "game8":
+                # no date from this source: new since the silent baseline = fresh
+                first = datetime.date.fromisoformat(held[code]["first_seen"])
+                fresh = (today - first).days <= COMMUNITY_FRESH_DAYS
             if fresh:
                 confirmed.append((item, "community"))
             else:
@@ -1104,6 +1170,7 @@ async def watch_loop():
         await seed_baseline()   # silent: records current codes, posts nothing
     else:
         await seed_feeds()      # migration for pre-feeds-seed states: silent, no-op when already done
+        await migrate_codes_source()
     while True:
         try:
             await check_codes()
@@ -1361,12 +1428,8 @@ def start(client, welcome_text_fn=None):
 # --------------------------------------------------------------------------
 
 async def _selftest():
-    print("== game8 fetch/parse ==")
-    html = await fetch_text(GAME8_CODES_URL)
-    if not html:
-        print("FAIL: game8 fetch")
-        return
-    parsed = parse_game8(html)
+    print(f"== codes fetch/parse (source={CODES_SOURCE}) ==")
+    parsed = await fetch_code_list()
     if not parsed:
         print("FAIL: parse (layout changed?)")
         return
