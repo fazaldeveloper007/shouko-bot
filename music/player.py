@@ -30,6 +30,8 @@ class GuildPlayer:
         self.generation = 0
         self.interrupting = False
         self.prefetch = None
+        self.auto_picked = set()   # id(track) of queue entries chosen by autoplay (not by a person)
+        self.auto_task = None
         self.temp = tempfile.TemporaryDirectory(prefix='kristy-music-')
         self.media_dir = pathlib.Path(self.temp.name)
         self.panel = None
@@ -98,12 +100,46 @@ class GuildPlayer:
         async with self.lock:
             if self.closed: raise MusicError('Voice session ended; join again')
             if len(self.queue) >= self.manager.queue_limit: raise MusicError('Queue is full')
+            await self._drop_auto_picks()   # a person's choice always goes before an autoplay guess
             self.queue.append(track)
             self.queued_at[id(track)] = time.monotonic()
             if start and not self.interrupting and (not self.task or self.task.done()):
                 self.task = asyncio.create_task(self.run())
             elif self.current is not None: self._prefetch_start()
             return len(self.queue)
+
+    async def _drop_auto_picks(self):
+        if not self.auto_picked: return
+        keep = [t for t in self.queue if id(t) not in self.auto_picked]
+        if len(keep) != len(self.queue):
+            for t in self.queue:
+                if id(t) in self.auto_picked: self.queued_at.pop(id(t), None)
+            self.queue.clear(); self.queue.extend(keep)
+            pf = self.prefetch
+            if pf and (not keep or keep[0].id != pf['id']):
+                await self._prefetch_cancel()
+        self.auto_picked.clear()
+
+    def _autoplay_lookahead(self):
+        # While a track plays, resolve autoplay's NEXT pick now so it can be prefetched
+        # like a manually queued song. Manual queue entries keep priority.
+        if not self.autoplay or self.closed or self.queue or self.last_track is None: return
+        if self.auto_task and not self.auto_task.done(): return
+        self.auto_task = asyncio.create_task(self._autoplay_lookahead_run(self.last_track))
+
+    async def _autoplay_lookahead_run(self, seed):
+        try:
+            candidates = await self.manager.media.related(seed, set(self.autoplay_history), set(self.autoplay_titles))
+        except Exception:
+            return
+        async with self.lock:
+            if self.closed or not self.autoplay or self.queue or self.last_track is not seed: return
+            for t in candidates:
+                if t.id not in self.autoplay_history:
+                    self.queue.append(t); self.queued_at[id(t)] = time.monotonic()
+                    self.auto_picked.add(id(t))
+                    self._prefetch_start()
+                    return
 
     async def run(self):
         try:
@@ -139,6 +175,7 @@ class GuildPlayer:
                     emit('PLAY_START','OK',elapsed=self.started-began)
                     await self.manager.panel(self)
                     self._prefetch_start()
+                    self._autoplay_lookahead()
                     # Paused time should not count against media playback duration.
                     remaining = track.duration + 30
                     while not ended.done() and remaining > 0:
@@ -212,6 +249,7 @@ class GuildPlayer:
     async def set_autoplay(self, enabled):
         async with self.lock:
             self.autoplay = enabled
+            if not enabled: await self._drop_auto_picks()
             if enabled and not self.current and not self.queue and not self.closed and (not self.task or self.task.done()):
                 self.task = asyncio.create_task(self.run())
         await self.manager.panel(self)
