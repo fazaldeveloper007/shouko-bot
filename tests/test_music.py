@@ -336,12 +336,25 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             return 'dummy',f
         related=Track('abcdefghijk','related song',19,1)
         p.manager.media.download=download;p.bridge.play=play;p.bridge.waiters={}
-        p.manager.media.related=AsyncMock(side_effect=[[related],[]])  # 2nd lookup: nothing unseen, stops
+        p.manager.media.related=AsyncMock(side_effect=[[related],[],[]])  # lookahead picks related; later lookups: nothing unseen, stops
         p.autoplay=True
         await p.add(track('seed'))
         await asyncio.wait_for(p.task,2)
         self.assertEqual(len(played),2)  # seed + one related, no infinite loop
-        self.assertEqual(p.manager.media.related.await_count,2)
+        self.assertEqual(p.manager.media.related.await_count,3)  # lookahead x2 + final refill
+    async def test_autoplay_lookahead_prefetches_next_pick(self):
+        p=self.player();downloads=[]
+        async def download(t,path,**kw): downloads.append((t.title,kw.get('background')));path.write_bytes(b'x');return path
+        related=Track('abcdefghijk','related song',19,1)
+        p.manager.media.download=download
+        p.manager.media.related=AsyncMock(return_value=[related])
+        p.autoplay=True;p.last_track=track('seed');p.autoplay_history.append(p.last_track.id)
+        p._autoplay_lookahead();await asyncio.wait_for(p.auto_task,1);await asyncio.sleep(.05)
+        self.assertEqual([t.title for t in p.queue],['related song'])
+        self.assertIn(('related song',True),downloads)  # prefetched in background before it is needed
+        await p.add(track('manual'))  # a person's pick goes ahead of the autoplay guess
+        self.assertEqual([t.title for t in p.queue],[track('manual').title])
+        await p.close()
     async def test_autoplay_off_never_searches(self):
         p=self.player();played=[]
         async def download(t,path,**kw): path.write_bytes(b'dummy');return path
