@@ -226,6 +226,7 @@ class AutoChat:
         """
         today = self.today().isoformat()
         if self.state.get("date") == today:
+            self._ensure_slot_ahead()
             return
         now = self._now()
         planned = plan_day(self.today(), self.rng)
@@ -244,6 +245,32 @@ class AutoChat:
                      ", ".join(slot.strftime("%H:%M") for slot in slots))
         else:
             log.info("gf auto: no slot left today for %s (window closed)", today)
+
+    def _ensure_slot_ahead(self):
+        """Keep today from going empty.
+
+        A stored plan can be spent: the phone slept through the slots, or the
+        plan was written by an older build. If nothing is pending and fewer
+        than MIN_PER_DAY messages have gone out, add one catch-up slot while
+        the window is still open (bounded, so it can never spam).
+        """
+        now = self._now()
+        pending = [raw for raw in self.state.get("slots") or []
+                   if raw not in self.state.get("sent", [])
+                   and raw not in self.state.get("skipped", [])]
+        if pending:
+            return
+        if len(self.state.get("sent") or []) >= MIN_PER_DAY:
+            return
+        if not window_open(now):
+            return
+        slot = self.catch_up_slot(now)
+        if slot is None:
+            return
+        self.state.setdefault("slots", []).append(slot.isoformat())
+        self.save()
+        log.info("gf auto: today's plan was spent; added a catch-up slot at %s",
+                 slot.strftime("%H:%M"))
 
     def catch_up_slot(self, now):
         """One slot soon after a late boot, inside the window; None if closed."""
