@@ -140,6 +140,29 @@ def _slot(day, minute):
                              minute // 60, minute % 60, tzinfo=IST)
 
 
+def window_open(now):
+    """True while today's sending window is still open."""
+    minute = now.hour * 60 + now.minute
+    return WINDOW_START <= minute < WINDOW_END
+
+
+FALLBACK_LINES = (
+    "{name}, aaj kahan gayab ho? kuch batao na kya kar rahe ho",
+    "{name}, khana khaya? bhookhe mat rehna",
+    "{name}, aaj koi achhi pull lagi kya? sunao",
+    "{name}, bore ho rahi hoon, kuch baat karo na",
+    "{name}, itni der se kuch bola hi nahi, busy ho kya",
+)
+
+
+def fallback_line(name, recent=(), rng=None):
+    """A safe line when the model call fails, so a slot is never silently lost."""
+    rng = rng or random.Random()
+    options = [line.format(name=name or "suno") for line in FALLBACK_LINES]
+    fresh = [line for line in options if line not in set(recent or ())]
+    return rng.choice(fresh or options)
+
+
 def plan_day(day, rng=None):
     """2-4 random times today, inside the daytime window, never close together."""
     rng = rng or random.Random()
@@ -194,18 +217,44 @@ class AutoChat:
         return self._now().astimezone(IST).date()
 
     def ensure_plan(self):
-        """Plan today's slots once; a new IST day plans fresh ones."""
+        """Plan today's slots once; a new IST day plans fresh ones.
+
+        Only times still ahead are kept: a plan made at 15:00 must not fill
+        the morning with slots that are already gone (that is how a whole day
+        went by with no message on 2026-12-12). If nothing is left but the
+        window is still open, one catch-up slot is added soon after boot.
+        """
         today = self.today().isoformat()
         if self.state.get("date") == today:
             return
-        slots = plan_day(self.today(), self.rng)
+        now = self._now()
+        planned = plan_day(self.today(), self.rng)
+        slots = [slot for slot in planned if slot >= now]
+        if not slots and window_open(now):
+            catch_up = self.catch_up_slot(now)
+            if catch_up is not None:
+                slots = [catch_up]
         recent = self.state.get("recent") or []
         self.state = {"date": today,
                       "slots": [slot.isoformat() for slot in slots],
                       "sent": [], "skipped": [], "recent": recent[-RECENT_KEEP:]}
         self.save()
-        log.info("gf auto: planned %d messages for %s at %s", len(slots), today,
-                 ", ".join(slot.strftime("%H:%M") for slot in slots))
+        if slots:
+            log.info("gf auto: planned %d message(s) for %s at %s", len(slots), today,
+                     ", ".join(slot.strftime("%H:%M") for slot in slots))
+        else:
+            log.info("gf auto: no slot left today for %s (window closed)", today)
+
+    def catch_up_slot(self, now):
+        """One slot soon after a late boot, inside the window; None if closed."""
+        minute = now.hour * 60 + now.minute
+        target = min(WINDOW_END, minute + self.rng.randint(20, 45))
+        if target <= minute:
+            return None
+        return _slot(self.today(), target)
+
+    def planned_times(self):
+        return [raw[11:16] for raw in self.state.get("slots") or []]
 
     def due(self):
         """The slot that should go out now, or None. Stale slots are skipped."""
