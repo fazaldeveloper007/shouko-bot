@@ -98,6 +98,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         announcements.BIRTHDAY_TIME = "09:05"
         announcements.BIRTHDAY_LAST_MINUTE = 720
         announcements.BIRTHDAY_EVE = False
+        announcements.BIRTHDAY_CATCHUP = False
         announcements.DRY_RUN = False
         self.posts = []
 
@@ -304,6 +305,75 @@ class LateTests(CheckTests):
         self.assertIn('HAPPY BIRTHDAY KAEYA', self.posts[0][1])
 
 
+class CatchupTests(CheckTests):
+    """Bot was offline through the whole 09:05-12:00 window (Termux killed
+    overnight): the missed wish still goes out later the same day, photo only."""
+
+    def setUp(self):
+        super().setUp()
+        announcements.BIRTHDAY_CATCHUP = True
+        announcements.BIRTHDAY_CATCHUP_MAX_TRIES = 3
+
+    async def test_window_respected(self):
+        # Catch-up mode softens the noon cut-off on purpose; nothing may go out
+        # before the first post time, though.
+        p = self.patched(self.fake_bytes_ok)
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(datetime.datetime(2027, 12, 18, 8, 59))
+        self.assertFalse(self.posts)
+
+    async def test_after_noon_posts_once_with_photo(self):
+        now = datetime.datetime(2027, 12, 18, 16, 30)  # Neuvillette, owner art
+        p = self.patched(self.fake_bytes_ok)
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(now)
+            self.assertEqual(len(self.posts), 1)
+            cid, text, label, image = self.posts[0]
+            self.assertEqual(cid, announcements.BIRTHDAY_CHANNEL_ID)
+            self.assertTrue(text.startswith('# HAPPY BIRTHDAY NEUVILLETTE'))
+            self.assertIn('"People of Fontaine, your sins are forgiven!"', text)
+            self.assertIsNotNone(image)
+            await announcements._birthday_check(now)
+        self.assertEqual(len(self.posts), 1)  # once per character per day
+
+    async def test_before_first_post_time_stays_silent(self):
+        p = self.patched(self.fake_bytes_ok)
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(datetime.datetime(2027, 12, 18, 8, 59))
+        self.assertFalse(self.posts)
+
+    async def test_catchup_never_posts_text_only(self):
+        now = datetime.datetime(2027, 12, 18, 16, 30)
+        with patch.dict(announcements.BIRTHDAY_LOCAL_ART, {}, clear=True):
+            p = self.patched(self.fake_bytes_fail)
+            with p[0], p[1], p[2]:
+                for _ in range(announcements.BIRTHDAY_CATCHUP_MAX_TRIES + 2):
+                    await announcements._birthday_check(now)
+        self.assertFalse(self.posts)  # photo required for a catch-up
+        self.assertIn('Neuvillette',
+                      announcements._state['birthday_done']['2027-12-18'])
+
+    async def test_catchup_retries_while_art_is_still_loading(self):
+        now = datetime.datetime(2027, 12, 18, 16, 30)
+        with patch.dict(announcements.BIRTHDAY_LOCAL_ART, {}, clear=True):
+            p = self.patched(self.fake_bytes_fail)
+            with p[0], p[1], p[2]:
+                await announcements._birthday_check(now)
+            self.assertFalse(self.posts)
+            q = self.patched(self.fake_bytes_ok)
+            with q[0], q[1], q[2]:
+                await announcements._birthday_check(now)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIsNotNone(self.posts[0][3])
+
+    async def test_disabled_restores_skip_the_day(self):
+        announcements.BIRTHDAY_CATCHUP = False
+        p = self.patched(self.fake_bytes_ok)
+        with p[0], p[1], p[2]:
+            await announcements._birthday_check(datetime.datetime(2027, 12, 18, 16, 30))
+        self.assertFalse(self.posts)
+
+
 class SniffTests(unittest.TestCase):
     def test_magic_bytes(self):
         sniff = announcements.sniff_image
@@ -325,6 +395,7 @@ class NonImageBytesTests(unittest.IsolatedAsyncioTestCase):
         announcements.BIRTHDAY_TIME = "09:05"
         announcements.BIRTHDAY_LAST_MINUTE = 720
         announcements.BIRTHDAY_EVE = False
+        announcements.BIRTHDAY_CATCHUP = False
         announcements.DRY_RUN = False
         self.posts = []
 
