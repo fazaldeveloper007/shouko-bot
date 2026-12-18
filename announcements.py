@@ -18,9 +18,13 @@ Everything here is config-by-env with safe defaults for Fazal's server:
   BIRTHDAY_TIME           first post time, default 09:05 (after good-morning)
   BIRTHDAY_TZ             IANA zone, default = MORNING_TZ
   BIRTHDAY_PING           1 = prepend @everyone (default 0, quiet wish)
-                          Window: owner approved any time midnight-to-noon;
-                          posts stop at 12:00 local and are skipped if the bot
-                          was offline through the whole window (no late catch-up).
+                          Window: owner approved any time midnight-to-noon, so
+                          the wish goes out 09:05-12:00 local.
+  BIRTHDAY_CATCHUP        default 1: if the bot was offline for that whole
+                          window (Termux killed overnight is the usual reason),
+                          the missed wish still goes out later the same day -
+                          with the photo only, never text-only, once per
+                          character. Set 0 for the old skip-the-day behaviour.
   OFFICIAL_UIDS           comma HoYoLAB uids treated as official, default 1015537
   ANNOUNCE_CODES_MODE     off (default) | strict | community
                             off:       codes feature disabled
@@ -89,6 +93,8 @@ BIRTHDAY_CHANNEL_ID = os.getenv("BIRTHDAY_CHANNEL_ID", "1438772091116847247").st
 BIRTHDAY_TIME = os.getenv("BIRTHDAY_TIME", "09:05").strip()
 BIRTHDAY_TZ = os.getenv("BIRTHDAY_TZ", MORNING_TZ).strip()
 BIRTHDAY_PING = _flag("BIRTHDAY_PING", "0")
+BIRTHDAY_CATCHUP = _flag("BIRTHDAY_CATCHUP", "1")  # late same-day catch-up for a wish missed because the bot was off
+BIRTHDAY_CATCHUP_MAX_TRIES = 10       # photo tries before a catch-up is given up (never text-only)
 BIRTHDAY_LAST_MINUTE = int(os.getenv("BIRTHDAY_LAST_MINUTE", str(12 * 60)))  # window ends at noon local (minutes after midnight)
 BIRTHDAY_LATE = os.getenv("BIRTHDAY_LATE", "").strip()  # one-time catch-up, "YYYY-MM-DD:Name": photo REQUIRED, never text-only
 BIRTHDAY_LATE_MAX_TRIES = 6
@@ -732,13 +738,22 @@ def _birthday_text(name, emoji, line):
     return text
 
 async def _birthday_check(now):
-    """Post any not-yet-posted wishes for today's characters. Loop calls this."""
+    """Post any not-yet-posted wishes for today's characters. Loop calls this.
+
+    Normal window: BIRTHDAY_TIME (09:05) up to BIRTHDAY_LAST_MINUTE (12:00).
+    Catch-up: if the bot was offline through that whole window, the missed wish
+    still goes out later the same day, photo only (never text-only), once per
+    character. Set BIRTHDAY_CATCHUP=0 to skip the day instead.
+    """
     minutes = now.hour * 60 + now.minute
     try:
         hh, mm = (int(x) for x in BIRTHDAY_TIME.split(":")[:2])
     except Exception:
         hh, mm = 9, 5
-    if not (hh * 60 + mm <= minutes < BIRTHDAY_LAST_MINUTE):
+    if minutes < hh * 60 + mm:
+        return
+    late = minutes >= BIRTHDAY_LAST_MINUTE
+    if late and not BIRTHDAY_CATCHUP:
         return
     if BIRTHDAY_EVE:
         # The wish goes out the evening before: look up tomorrow's characters.
@@ -803,6 +818,18 @@ async def _birthday_check(now):
         if not data:
             fails[name] = fails.get(name, 0) + 1
             save_state()
+            if late:
+                # A catch-up carries the photo (the owner's rule for the late
+                # Kaeya wish). If it never loads, today's wish is skipped.
+                if fails[name] >= BIRTHDAY_CATCHUP_MAX_TRIES:
+                    log.warning("announcements: catch-up art for %s never loaded; skipping today's late wish (never text-only)",
+                                name)
+                    done.append(name)
+                    save_state()
+                else:
+                    log.warning("announcements: catch-up art load failed for %s (try %d of %d), will retry",
+                                name, fails[name], BIRTHDAY_CATCHUP_MAX_TRIES)
+                continue
             if fails[name] < BIRTHDAY_IMG_MAX_TRIES:
                 log.warning("announcements: birthday image load failed for %s (try %d of %d), will retry",
                             name, fails[name], BIRTHDAY_IMG_MAX_TRIES)
@@ -815,6 +842,9 @@ async def _birthday_check(now):
         text = _birthday_text(name, BIRTHDAY_EMOJI.get(name, ''), line)
         if await _post(BIRTHDAY_CHANNEL_ID, text, f"birthday {name}", image=image):
             if not DRY_RUN:
+                if late:
+                    log.info("announcements: birthday wish for %s posted late (missed the morning window)",
+                             name)
                 done.append(name)
                 if len(_state["birthday_done"]) > 10:
                     for old in sorted(k for k in _state["birthday_done"] if k != today)[:-10]:
@@ -1492,3 +1522,4 @@ if __name__ == "__main__":
     if os.environ.get("MEMORY_DIR") is None:
         MEMORY_DIR = "./memory"
     asyncio.run(_selftest())
+
