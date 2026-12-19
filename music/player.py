@@ -1,5 +1,6 @@
 """Per-guild queues, dynamic caller VC, serialized controls and cleanup."""
 import asyncio
+import logging
 from collections import deque
 import pathlib
 import secrets
@@ -9,6 +10,13 @@ import discord
 from .media import Media, MediaError
 from .transport import Bridge, VoiceFailure
 from .diagnostics import emit, engine_label
+
+log = logging.getLogger("kristy.music")
+
+# How many times one session may rebuild itself after Discord drops the voice
+# connection before she gives up and asks for /joinvckristy again.
+RECOVER_LIMIT = 2
+
 
 class MusicError(Exception): pass
 
@@ -41,6 +49,8 @@ class GuildPlayer:
         self.panel_status = None
         self.panel_orphans = []
         self.autoplay = False
+        self.recoveries = 0     # session rebuilds used since the last healthy track
+        self.recovering = False
         self.last_track = None
         self.autoplay_history = deque(maxlen=25)
         self.autoplay_titles = deque(maxlen=25)
@@ -60,8 +70,55 @@ class GuildPlayer:
         emit('VOICE_CONNECT','OK',elapsed=time.monotonic()-began)
 
     async def engine_failed(self):
+        """The voice engine died: Discord dropped us, the worker exited, DAVE lost.
+
+        A dropped voice session is usually transient (a network blip on the
+        hosting phone, a Discord voice-session rotation, a DAVE re-key), so the
+        session is rebuilt in the same VC and the queue is kept instead of being
+        thrown away. Only a rebuild that itself fails falls back to the old
+        "queue cleared, /joinvckristy" line.
+        """
         code = engine_label(getattr(self.bridge, 'failure_code', None))
+        # `or self.recovering`: the run loop may be rebuilding this same session
+        # right now - never tear down what another path is repairing.
+        if await self.recover(code) or self.recovering:
+            if not self.task or self.task.done():
+                self.task = asyncio.create_task(self.run())
+            await self.manager.panel(self)
+            return
         await self.manager.remove(self, f'Voice connection failed ({code}). Queue cleared; request /joinvckristy to start a fresh session.')
+
+    async def recover(self, code=''):
+        """Rebuild the voice session in the same channel, keeping the queue.
+
+        Returns False when this session has already used its rebuilds or the
+        rebuild failed, so the caller can fall back to the old behaviour. Never
+        raises: a failed rebuild is a failed rebuild, not a crashed task.
+        """
+        if self.closed or self.recovering or self.recoveries >= RECOVER_LIMIT:
+            return False
+        self.recovering = True
+        try:
+            self.recoveries += 1
+            await self._prefetch_cancel()
+            old, self.bridge = self.bridge, None
+            if old is not None:
+                try: await old.disconnect(force=True)
+                except Exception: pass
+            # A stale voice state (leave that never reached Discord) blocks a
+            # fresh join, so drop it once and let the guild settle.
+            try: await self.manager._clear_stale_voice(self.channel.guild)
+            except Exception: pass
+            await self.connect()
+            emit('VOICE_CONNECT','OK')
+            log.info("music: voice session rebuilt after %s (attempt %d/%d)",
+                     code, self.recoveries, RECOVER_LIMIT)
+            return True
+        except Exception as e:
+            log.warning("music: voice rebuild after %s failed: %s", code, type(e).__name__)
+            return False
+        finally:
+            self.recovering = False
 
     def _prefetch_start(self):
         # Download the next queued track in the background while the current one plays.
@@ -172,6 +229,7 @@ class GuildPlayer:
                     token, ended = await self.bridge.play(path)
                     emit('VOICE_PLAY','OK',elapsed=time.monotonic()-voice_began)
                     self.started = time.monotonic(); self.start_timeouts = 0
+                    self.recoveries = 0   # a healthy track resets the rebuild budget
                     emit('PLAY_START','OK',elapsed=self.started-began)
                     await self.manager.panel(self)
                     self._prefetch_start()
@@ -206,6 +264,18 @@ class GuildPlayer:
                         await self.manager.note(self, 'Voice engine is slow to start tracks. Staying in VC; try playing again in a moment.')
                         return
                     await self.manager.note(self, 'That track was slow to start; skipped it.')
+                except VoiceFailure as exc:
+                    # The session died mid-track (Discord removed us, worker
+                    # exited, DAVE lost): rebuild it and play this same track
+                    # again instead of clearing everything.
+                    code = engine_label(str(exc) or None)
+                    if await self.recover(code) or self.recovering:
+                        self.queue.appendleft(track)
+                        self.queued_at[id(track)] = time.monotonic()
+                        await asyncio.sleep(.5)  # let a rebuild in flight finish
+                        continue
+                    await self.manager.remove(self, f'Voice connection failed ({code}). Queue cleared; request /joinvckristy to start a fresh session.')
+                    return
                 except Exception:
                     await self.manager.remove(self, 'Playback failed. Queue cleared; join again for a fresh session.')
                     return
