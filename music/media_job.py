@@ -41,12 +41,26 @@ def reusable_source(info):
     if not isinstance(headers,dict) or any(not isinstance(k,str) or not isinstance(v,str) or '\r' in k+v or '\n' in k+v for k,v in headers.items()):return None
     return {k:info.get(k) for k in ('id','title','duration','abr','is_live','live_status','url','ext','acodec','http_headers')}
 
-def _perform(request, rows):
-    from yt_dlp import YoutubeDL
+# A download attempt that fails this way is worth one more try with a FRESH
+# extraction: the googlevideo URL yt-dlp hands over is signed and short-lived,
+# and a refused/expired one (HTTP 403/410) is the usual reason a track that
+# exists still will not download.
+RETRY_CODES = frozenset(('HTTP_FAILED', 'SOURCE_REJECTED', 'BAD_RESPONSE',
+                         'NETWORK_FAILED', 'NETWORK_TIMEOUT', 'EXTRACT_FAILED'))
+DOWNLOAD_ATTEMPTS = 2
+
+
+def _opts(request):
     opts=dict(quiet=True,no_warnings=True,logger=Quiet(),noplaylist=True,
-        js_runtimes={'node':{}},socket_timeout=10,retries=0,extractor_retries=0,
+        js_runtimes={'node':{}},socket_timeout=10,retries=0,extractor_retries=1,
         cachedir=False,skip_download=True,format='bestaudio[ext=webm][acodec=opus]',playlistend=5)
     if request['mode']=='search':opts['extract_flat']='in_playlist'
+    return opts
+
+
+def _extract_info(request, rows, opts):
+    """yt-dlp metadata for one request (search / related / download source)."""
+    from yt_dlp import YoutubeDL
     start=time.monotonic()
     prepared=request.get('prepared')
     reused=(request['mode']=='download' and isinstance(prepared,dict) and
@@ -80,15 +94,12 @@ def _perform(request, rows):
     except TimeoutError:raise JobFailure('NETWORK_TIMEOUT',stage='EXTRACT') from None
     except Exception:raise JobFailure('EXTRACT_FAILED',stage='EXTRACT') from None
     rows.append(dict(stage='SOURCE_REUSE' if reused else 'EXTRACT',code='OK',seconds=time.monotonic()-start))
-    if request['mode']=='related':
-        items=info.get('entries') or []
-        safe=[{k:i.get(k) for k in ('id','title','duration','is_live','live_status')} for i in items if i]
-        return dict(ok=True,items=safe,diagnostics=rows)
-    if request['mode']=='search':
-        items=info.get('entries') if info.get('_type') in ('playlist','multi_video') else [info]
-        safe=[{k:i.get(k) for k in ('id','title','duration','is_live','live_status')} for i in items if i]
-        source=reusable_source(info) if not request['value'].startswith('ytsearch') else None
-        return dict(ok=True,items=safe[:5],diagnostics=rows,prepared=source)
+    return info
+
+
+def _download_once(request, rows, opts):
+    """One extract -> validate -> fetch pass for a single track."""
+    info=_extract_info(request, rows, opts)
     try:track=Track.parse(info,0)
     except Exception:raise JobFailure('BAD_AUDIO',stage='VALIDATE') from None
     if request.get('expected_id') and track.id!=request['expected_id']:raise JobFailure('SOURCE_CHANGED',stage='VALIDATE')
@@ -102,6 +113,49 @@ def _perform(request, rows):
         raise
     rows.append(dict(stage='FETCH',code='OK',seconds=time.monotonic()-start,bytes=total))
     return dict(ok=True,id=track.id,bytes=total,diagnostics=rows)
+
+
+def _download(request, rows, opts):
+    """A track download, retried once with a brand-new extraction.
+
+    Attempt two drops the prepared (search-time or prefetched) source, so yt-dlp
+    signs a fresh URL instead of reusing the one the CDN just refused. Anything
+    still failing after that is a real failure: the player then skips the track
+    and says so, which is what Fazal asked for.
+    """
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        req = request if attempt == 0 else dict(request, prepared=None)
+        # fetch_audio writes with 'xb': a half-written file from the previous
+        # attempt would fail the retry as a local IO error before it starts.
+        dest = request.get('destination')
+        if dest:
+            try: pathlib.Path(dest).unlink(missing_ok=True)
+            except OSError: pass
+        try:
+            return _download_once(req, rows, opts)
+        except JobFailure as exc:
+            rows.append(dict(stage=exc.stage, code=exc.code, status=exc.status,
+                             seconds=getattr(exc,'seconds',None), bytes=getattr(exc,'size',None)))
+            if exc.code not in RETRY_CODES or attempt+1 >= DOWNLOAD_ATTEMPTS:
+                raise
+    raise JobFailure('WORKER_FAILED')
+
+
+def _perform(request, rows):
+    opts=_opts(request)
+    if request['mode']=='download':
+        return _download(request, rows, opts)
+    info=_extract_info(request, rows, opts)
+    if request['mode']=='related':
+        items=info.get('entries') or []
+        safe=[{k:i.get(k) for k in ('id','title','duration','is_live','live_status')} for i in items if i]
+        return dict(ok=True,items=safe,diagnostics=rows)
+    if request['mode']=='search':
+        items=info.get('entries') if info.get('_type') in ('playlist','multi_video') else [info]
+        safe=[{k:i.get(k) for k in ('id','title','duration','is_live','live_status')} for i in items if i]
+        source=reusable_source(info) if not request['value'].startswith('ytsearch') else None
+        return dict(ok=True,items=safe[:5],diagnostics=rows,prepared=source)
+    raise JobFailure('WORKER_FAILED')
 
 
 def fetch_audio(url, headers, path, maximum, *, opener=None):
