@@ -19,6 +19,13 @@ log = logging.getLogger("kristy.diary")
 MEMORY_DIR = Path(os.getenv("MEMORY_DIR") or (Path(__file__).resolve().parent / "memory"))
 MAX_FACTS = 0         # 0 = never auto-prune: a remembered fact stays until someone asks to delete it
 MAX_FACT_CHARS = 140  # one fact = one short line
+# What rides in ONE reply. Nothing is ever deleted from a diary (Fazal,
+# 2026-12-01: no auto-forget); these only bound the block the model reads, so a
+# diary that has been growing for weeks cannot crowd out the live conversation.
+PROMPT_MAX_FACTS = 24       # facts shown for this member
+PROMPT_FACT_CHARS = 1600    # ... and the text budget they share
+SHARED_MAX_FACTS = 10       # facts shown about a mentioned member
+SHARED_FACT_CHARS = 700     # ... and their budget
 MAX_NAME_CHARS = 40
 
 # Messages that suggest the member is telling her something durable about themselves
@@ -246,6 +253,35 @@ def merge(diary, new_facts, name=None, now=None, origin=None):
 SHARE_ALL = (os.getenv("DIARY_SHARE_ALL", "1").strip().lower() not in ("0", "false", "no", "off"))
 
 
+def _pick_facts(facts, message_text="", limit=PROMPT_MAX_FACTS, budget=PROMPT_FACT_CHARS):
+    """Which stored facts to show in this reply: the ones the message points at
+    first, then the newest, inside a hard count and character budget.
+
+    Returns (facts_in_their_stored_order, how_many_were_left_out). Selection only
+    - the store itself is untouched, so an older note still comes back the day
+    the talk is about it.
+    """
+    facts = [item for item in facts or [] if isinstance(item, dict) and item.get("t")]
+    if not facts:
+        return [], 0
+    words = _tokens(message_text or "")
+    def _score(item):
+        return len(words & _tokens(item["t"])) if words else 0
+    order = sorted(range(len(facts)),
+                   key=lambda i: (-_score(facts[i]), -(facts[i].get("ts") or 0), -i))
+    chosen, used = [], 0
+    for i in order:
+        if len(chosen) >= limit:
+            break
+        size = len(facts[i]["t"]) + 3
+        if used + size > budget:
+            continue
+        chosen.append(i)
+        used += size
+    chosen.sort()
+    return [facts[i] for i in chosen], len(facts) - len(chosen)
+
+
 def shared_block(diary_data, display_name, guild_id, channel_id):
     """Facts about ANOTHER member that may be repeated in the current channel.
 
@@ -261,9 +297,13 @@ def shared_block(diary_data, display_name, guild_id, channel_id):
         # Owner decision 2026-12-01: the server is not private, so every fact
         # about a mentioned member is usable in any channel (DIARY_SHARE_ALL=0
         # restores the old same-channel-only rule).
-        lines = [f"- {item['t']}" for item in diary_data.get("facts") or []]
+        shown, hidden = _pick_facts(diary_data.get("facts") or [], "",
+                                    limit=SHARED_MAX_FACTS, budget=SHARED_FACT_CHARS)
+        lines = [f"- {item['t']}" for item in shown]
         if diary_data.get("name"):
             lines.insert(0, f"- Likes to be called: {diary_data['name']}")
+        if hidden > 0:
+            lines.append(f"(and {hidden} older notes about them you also remember)")
         if not lines:
             return ""
         return "\n".join([
@@ -275,13 +315,13 @@ def shared_block(diary_data, display_name, guild_id, channel_id):
         ])
     if type(guild_id) is not int or type(channel_id) is not int:
         return ""
-    lines = []
-    for item in diary_data.get("facts") or []:
-        if type(item.get("ch")) is not int or type(item.get("g")) is not int:
-            continue
-        if item["g"] != guild_id or item["ch"] != channel_id:
-            continue
-        lines.append(f"- {item['t']}")
+    usable = [item for item in diary_data.get("facts") or []
+              if type(item.get("ch")) is int and type(item.get("g")) is int
+              and item["g"] == guild_id and item["ch"] == channel_id]
+    shown, hidden = _pick_facts(usable, "", limit=SHARED_MAX_FACTS, budget=SHARED_FACT_CHARS)
+    lines = [f"- {item['t']}" for item in shown]
+    if hidden > 0:
+        lines.append(f"(and {hidden} older notes about them you also remember)")
     if not lines:
         return ""
     return "\n".join([
@@ -293,8 +333,13 @@ def shared_block(diary_data, display_name, guild_id, channel_id):
     ])
 
 
-def prompt_block(diary, display_name=""):
-    """Compact text for the system instruction ('' when there is nothing)."""
+def prompt_block(diary, display_name="", message_text=""):
+    """Compact text for the system instruction ('' when there is nothing).
+
+    Bounded on purpose: the notes that match this message come first, then the
+    newest, inside PROMPT_MAX_FACTS / PROMPT_FACT_CHARS. Everything stays stored
+    - a note that does not fit here is only left out of this one reply.
+    """
     if not diary or (not diary.get("facts") and not diary.get("name")):
         return ""
     lines = [
@@ -303,8 +348,12 @@ def prompt_block(diary, display_name=""):
     ]
     if diary.get("name"):
         lines.append(f"- Likes to be called: {diary['name']}")
-    for item in diary.get("facts", []):
+    shown, hidden = _pick_facts(diary.get("facts") or [], message_text)
+    for item in shown:
         lines.append(f"- {item['t']}")
+    if hidden > 0:
+        lines.append(f"(and {hidden} older notes about them you also remember - bring one up only "
+                     "if the talk actually touches it)")
     mb = mood_block(diary)
     if mb:
         lines.append(mb.strip())
