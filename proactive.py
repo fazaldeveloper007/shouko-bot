@@ -41,6 +41,9 @@ ENABLED = _flag("PROACTIVE_ENABLED", "0")
 MENTIONS = _flag("PROACTIVE_MENTIONS", "0")  # default: no tags on proactive posts
 GRACE_MINUTES = int(os.getenv("PROACTIVE_GRACE_MINUTES", "0"))  # no intentional wait; verdict + caps still gate
 OPENER_IDLE_HOURS = float(os.getenv("PROACTIVE_OPENER_IDLE_HOURS", "4"))
+# An opener also needs the channel to be genuinely quiet right now: the last
+# human line in it must be at least this old (checked against Discord itself).
+OPENER_QUIET_MINUTES = float(os.getenv("PROACTIVE_OPENER_QUIET_MINUTES", "45"))
 COOLDOWN_MINUTES = int(os.getenv("PROACTIVE_COOLDOWN_MINUTES", "60"))
 DAILY_CAP = int(os.getenv("PROACTIVE_DAILY_CAP", "3"))
 QUIET_START = os.getenv("PROACTIVE_QUIET_START", "23:00")  # IST, inclusive
@@ -177,8 +180,15 @@ class Proactive:
         self.save()
 
     def seed_activity(self, channel_id):
-        """Startup: no history known, so idle clock starts at boot (no instant opener)."""
-        self.state["last_human"].setdefault(str(channel_id), self._now())
+        """Startup: the idle clock starts at boot, not at whatever an old state
+        file says.
+
+        Keeping a stored timestamp made a restart look like hours of silence, so
+        a bot that came back up while people were chatting posted a quiet-server
+        opener into a live conversation (Fazal's "server itna shant kyu hai").
+        """
+        self.state["last_human"][str(channel_id)] = self._now()
+        self.save()
 
     def opener_due(self, channel_id):
         """True when the channel has been human-quiet long enough for one opener."""
