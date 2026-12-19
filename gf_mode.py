@@ -46,9 +46,14 @@ USER_IDS = {part for part in re.split(r"[,\s]+", os.getenv("KRISTY_GF_USER_IDS",
             if part}
 
 AUTO_ENABLED = _flag("KRISTY_GF_AUTO", "1")
-MIN_PER_DAY = _int("KRISTY_GF_AUTO_MIN", 2, 1, 12)
-MAX_PER_DAY = _int("KRISTY_GF_AUTO_MAX", 4, MIN_PER_DAY, 12)
+# Schedule (Fazal, 2026-12-20): "GF mode ka rate kam kardo, daily nahi bhejenge" -
+# two or three messages a WEEK, not two to four a day. The tone is untouched;
+# only how often she starts one changed.
+WEEK_MIN = _int("KRISTY_GF_WEEK_MIN", 2, 1, 7)      # days per week with a message
+WEEK_MAX = _int("KRISTY_GF_WEEK_MAX", 3, WEEK_MIN, 7)
+PER_DAY = _int("KRISTY_GF_PER_DAY", 1, 1, 3)        # messages on a chosen day
 MIN_GAP_MINUTES = 120          # two auto-messages never land closer than this
+WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 WINDOW_START = 9 * 60          # 09:00 IST, the server is awake by then
 WINDOW_END = 22 * 60 + 30      # 22:30 IST, before the 23:00 quiet hours
 GRACE_MINUTES = 45             # a slot the bot missed by more than this is skipped, not sent late
@@ -163,10 +168,33 @@ def fallback_line(name, recent=(), rng=None):
     return rng.choice(fresh or options)
 
 
-def plan_day(day, rng=None):
-    """2-4 random times today, inside the daytime window, never close together."""
+def _week_key(day):
+    """ISO year-week key, so a new week re-plans and a stored plan cannot drift."""
+    iso = day.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def plan_week(day, rng=None, from_weekday=None):
+    """Which weekdays this week get a message: WEEK_MIN-WEEK_MAX days.
+
+    Two or three days a week (Fazal, 2026-12-20) instead of every day. Chosen at
+    random so it never lands on the same weekday every week, and sorted so the
+    log reads like a calendar. A plan made mid-week only uses the days still
+    ahead, so the week's messages are not spent on days that already passed.
+    """
     rng = rng or random.Random()
-    count = rng.randint(MIN_PER_DAY, MAX_PER_DAY)
+    count = rng.randint(WEEK_MIN, WEEK_MAX)
+    start = day.weekday() if from_weekday is None else max(0, min(6, from_weekday))
+    pool = list(range(start, 7))
+    if len(pool) < count:
+        pool = list(range(7))
+    return sorted(rng.sample(pool, min(count, len(pool))))
+
+
+def plan_day(day, rng=None):
+    """Today's times inside the daytime window, never close together."""
+    rng = rng or random.Random()
+    count = PER_DAY
     ticks = list(range(WINDOW_START, WINDOW_END + 1, 5))
     for _ in range(200):
         picks = sorted(rng.sample(ticks, count))
@@ -199,12 +227,15 @@ class AutoChat:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {"date": data.get("date", ""), "slots": list(data.get("slots") or []),
+                days = data.get("days")
+                return {"week": str(data.get("week") or ""),
+                        "days": [d for d in days if type(d) is int and 0 <= d <= 6] if isinstance(days, list) else [],
+                        "date": data.get("date", ""), "slots": list(data.get("slots") or []),
                         "sent": list(data.get("sent") or []), "skipped": list(data.get("skipped") or []),
                         "recent": list(data.get("recent") or [])}
         except Exception:
             pass
-        return {"date": "", "slots": [], "sent": [], "skipped": [], "recent": []}
+        return {"week": "", "days": [], "date": "", "slots": [], "sent": [], "skipped": [], "recent": []}
 
     def save(self):
         try:
@@ -217,42 +248,59 @@ class AutoChat:
         return self._now().astimezone(IST).date()
 
     def ensure_plan(self):
-        """Plan today's slots once; a new IST day plans fresh ones.
+        """Plan this week's days once, then today's slot if today is one of them.
 
-        Only times still ahead are kept: a plan made at 15:00 must not fill
-        the morning with slots that are already gone (that is how a whole day
-        went by with no message on 2026-12-12). If nothing is left but the
-        window is still open, one catch-up slot is added soon after boot.
+        Fazal (2026-12-20): two or three messages a week, not every day. The
+        week's days are chosen once at random, so it is not the same weekday
+        every week, and a day that is not chosen sends nothing at all. On a
+        chosen day the slot is planned once and kept across restarts; a slot the
+        phone slept through is skipped (his rule: skip, never send late), and a
+        late boot on a chosen day still gets one catch-up slot while the window
+        is open, so the week's message is not lost.
         """
-        today = self.today().isoformat()
-        if self.state.get("date") == today:
+        today = self.today()
+        week = _week_key(today)
+        if self.state.get("week") != week:
+            days = plan_week(today, self.rng, today.weekday())
+            recent = self.state.get("recent") or []
+            self.state = {"week": week, "days": days, "date": "", "slots": [],
+                          "sent": [], "skipped": [], "recent": recent[-RECENT_KEEP:]}
+            self.save()
+            log.info("gf auto: week %s planned on %s (%d message(s) this week)", week,
+                     ", ".join(WEEKDAY_NAMES[d] for d in days), len(days))
+        if today.weekday() not in (self.state.get("days") or []):
+            if self.state.get("date") != today.isoformat() or self.state.get("slots"):
+                self.state.update({"date": today.isoformat(), "slots": [], "sent": [], "skipped": []})
+                self.save()
+            return
+        if self.state.get("date") == today.isoformat():
             self._ensure_slot_ahead()
             return
         now = self._now()
-        planned = plan_day(self.today(), self.rng)
+        planned = plan_day(today, self.rng)
         slots = [slot for slot in planned if slot >= now]
         if not slots and window_open(now):
             catch_up = self.catch_up_slot(now)
             if catch_up is not None:
                 slots = [catch_up]
         recent = self.state.get("recent") or []
-        self.state = {"date": today,
-                      "slots": [slot.isoformat() for slot in slots],
-                      "sent": [], "skipped": [], "recent": recent[-RECENT_KEEP:]}
+        self.state.update({"date": today.isoformat(),
+                           "slots": [slot.isoformat() for slot in slots],
+                           "sent": [], "skipped": [], "recent": recent[-RECENT_KEEP:]})
         self.save()
         if slots:
-            log.info("gf auto: planned %d message(s) for %s at %s", len(slots), today,
+            log.info("gf auto: gf day %s - planned at %s", today,
                      ", ".join(slot.strftime("%H:%M") for slot in slots))
         else:
-            log.info("gf auto: no slot left today for %s (window closed)", today)
+            log.info("gf auto: gf day %s but no slot left (window closed)", today)
 
     def _ensure_slot_ahead(self):
-        """Keep today from going empty.
+        """Keep today from going empty on a chosen day.
 
-        A stored plan can be spent: the phone slept through the slots, or the
+        A stored plan can be spent: the phone slept through the slot, or the
         plan was written by an older build. If nothing is pending and fewer
-        than MIN_PER_DAY messages have gone out, add one catch-up slot while
-        the window is still open (bounded, so it can never spam).
+        than PER_DAY messages have gone out, add one catch-up slot while the
+        window is still open (bounded, so it can never spam).
         """
         now = self._now()
         pending = [raw for raw in self.state.get("slots") or []
@@ -260,7 +308,7 @@ class AutoChat:
                    and raw not in self.state.get("skipped", [])]
         if pending:
             return
-        if len(self.state.get("sent") or []) >= MIN_PER_DAY:
+        if len(self.state.get("sent") or []) >= PER_DAY:
             return
         if not window_open(now):
             return
@@ -282,6 +330,10 @@ class AutoChat:
 
     def planned_times(self):
         return [raw[11:16] for raw in self.state.get("slots") or []]
+
+    def week_days(self):
+        """The weekdays chosen for this week, as names, for the boot log."""
+        return [WEEKDAY_NAMES[d] for d in self.state.get("days") or [] if 0 <= d <= 6]
 
     def due(self):
         """The slot that should go out now, or None. Stale slots are skipped."""
