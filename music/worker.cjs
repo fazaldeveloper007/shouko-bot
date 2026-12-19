@@ -3,7 +3,7 @@
 const readline=require('node:readline'),fs=require('node:fs'),path=require('node:path');
 const v=require('@discordjs/voice'),{proof,encrypted,waitEncrypted}=require('./dave_gate.cjs');
 const out=m=>process.stdout.write(JSON.stringify(m)+'\n');
-let config,connection,methods,player,stream,resource,playingId,ready=false,ending=false,seq=0,readinessAbort,transitionAbort,userPaused=false;
+let config,connection,methods,player,stream,resource,playingId,ready=false,ending=false,seq=0,readinessAbort,transitionAbort,reconnectTimer=null,userPaused=false;const RECONNECT_GRACE_MS=8000;
 const pending=new Map();
 function stopTrack(notify=false){
  const id=playingId;playingId=null;
@@ -11,7 +11,7 @@ function stopTrack(notify=false){
  if(notify && id)out({type:'ended',id});
 }
 function shutdown(){
- if(ending)return;ending=true;ready=false;readinessAbort?.abort();transitionAbort?.abort();
+ if(ending)return;ending=true;ready=false;readinessAbort?.abort();transitionAbort?.abort();if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
  for(const timer of pending.values())clearTimeout(timer);pending.clear();stopTrack();
  try{if(connection && connection.state.status!==v.VoiceConnectionStatus.Destroyed)connection.destroy();}catch{}
  out({type:'stopped'});
@@ -61,10 +61,25 @@ function message(m){
   config={...m,mediaDir:path.resolve(m.mediaDir)};
   connection=v.joinVoiceChannel({guildId:m.guild,channelId:m.channel,selfDeaf:true,selfMute:false,daveEncryption:true,debug:false,group:'kristy-music',adapterCreator:api=>{methods=api;return {sendPayload,destroy:()=>{}};}});
   connection.on('error',()=>fail('VOICE_ERROR'));
+  // A transient Disconnected (phone network blip, Discord moving the voice
+  // region) is not the end of the session: @discordjs/voice resumes/reconnects
+  // by itself. Give it that window and only tear down if it never comes back,
+  // instead of killing a playing queue on the first hiccup.
   connection.on('stateChange',(_,s)=>{
    if(ending)return;
-   if(s.status===v.VoiceConnectionStatus.Ready)beginEncryptionWait();
-   else if(s.status===v.VoiceConnectionStatus.Disconnected || (ready && s.status!==v.VoiceConnectionStatus.Ready))fail('VOICE_DISCONNECTED');
+   const St=v.VoiceConnectionStatus;
+   if(s.status===St.Ready){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}beginEncryptionWait();return;}
+   if(s.status===St.Destroyed){fail('VOICE_DISCONNECTED');return;}
+   if(s.status===St.Disconnected){
+    if(!reconnectTimer)reconnectTimer=setTimeout(()=>{
+     reconnectTimer=null;
+     if(!ending && connection?.state?.status!==St.Ready)fail('VOICE_DISCONNECTED');
+    },RECONNECT_GRACE_MS);
+    return;
+   }
+   // Signalling/Connecting after we were already ready = the library is
+   // re-establishing the connection; wait for it rather than failing.
+   if(ready && s.status!==St.Connecting && s.status!==St.Signalling)fail('VOICE_DISCONNECTED');
   });
  }else if(m.type==='ack'){
   const t=pending.get(m.id);if(!t)return;clearTimeout(t);pending.delete(m.id);if(!m.ok)fail('GATEWAY_SEND_FAILED');
