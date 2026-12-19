@@ -2556,6 +2556,34 @@ def _schedule_proactive_kick(ch, label, delay_seconds):
     task.add_done_callback(_bg_tasks.discard)
 
 
+async def _channel_is_quiet(ch, minutes=None):
+    """Live check before an opener: is anyone actually talking in this channel?
+
+    The idle clock in proactive state can lag (a restart, a message that never
+    reached the tracker), and Fazal's rule is that a quiet-server opener must
+    never land in a live conversation - a busy channel is the opposite of a
+    quiet one. So ask Discord for the last few messages and stay silent unless
+    the newest human line is older than the quiet window. Any doubt = no opener.
+    """
+    window = proactive.OPENER_QUIET_MINUTES if minutes is None else minutes
+    try:
+        async for m in ch.history(limit=10):
+            if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None):
+                continue
+            age = time.time() - m.created_at.timestamp()
+            if age < window * 60:
+                if _proactive is not None:
+                    _proactive.note_activity(ch.id)  # re-sync the idle clock with reality
+                log.info("proactive: opener held in #%s (someone spoke %d min ago)",
+                         getattr(ch, "name", "?"), int(age // 60))
+                return False
+    except Exception:
+        log.warning("proactive: could not read #%s history; opener skipped",
+                    getattr(ch, "name", "?"))
+        return False
+    return True
+
+
 async def _proactive_loop():
     """Once a minute: due pendings -> AI verdict -> strict recheck -> one post."""
     await client.wait_until_ready()
@@ -2584,7 +2612,7 @@ async def _proactive_loop():
                     if posted:
                         continue  # one post per channel per cycle
                     # quiet-channel opener: one conversation starter after a long idle
-                    if _proactive.opener_due(ch.id):
+                    if _proactive.opener_due(ch.id) and await _channel_is_quiet(ch):
                         hist = [f"{a}: {c}" for a, _id, c in list(history.get(ch.id, []))[-15:]]
                         _op_tok = retrying.set_op(
                             f"proactive opener in #{retrying.clean_name(label)} in "
@@ -2629,8 +2657,10 @@ def _gf_auto_start():
     task = asyncio.create_task(_gf_auto_loop(channel, guild))
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
-    log.info("gf auto: on for %s in #%s; today's slots: %s", ", ".join(sorted(gf_mode.USER_IDS)),
-             getattr(channel, "name", "?"), ", ".join(_gf_auto.planned_times()) or "none left today")
+    log.info("gf auto: on for %s in #%s; this week's days: %s; today's slot: %s",
+             ", ".join(sorted(gf_mode.USER_IDS)), getattr(channel, "name", "?"),
+             ", ".join(_gf_auto.week_days()) or "none this week",
+             ", ".join(_gf_auto.planned_times()) or "none today")
 
 
 def _gf_target_present(channel_id, target_id):
@@ -3673,7 +3703,7 @@ async def _handle_message(message):
 
     # load this member's diary (fail-open: any problem just means no diary block)
     try:
-        diary_block = diary.prompt_block(diary.load(user_id), speaker)
+        diary_block = diary.prompt_block(diary.load(user_id), speaker, content)
         diary_block += self_diary.prompt(message.guild.id)
         # Shared server memory (same-channel only): facts remembered about a
         # mentioned member from THIS channel, never from other channels or guilds.
