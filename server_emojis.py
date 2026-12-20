@@ -6,32 +6,43 @@ capped list goes into her prompt so she knows they exist and can prefer them,
 and her replies are checked on the way out so a made-up ``<:name:id>`` never
 shows up as a broken ":name:" on Discord.
 
-A custom emoji's NAME is not its meaning: ``kekw`` or ``catjam`` say nothing
-about what they convey, and treating every one of them as laughter is exactly
-the mistake Fazal reported (2026-12-20). So each emoji also has a meaning,
-kept in a plain hand-editable file, ``memory/emoji_meanings.json``::
+A custom emoji's NAME is not its meaning. Fazal's server names every emoji
+``emoji_2``, ``emoji_3`` ... ``emoji_47`` (2026-12-20), so the name carries
+nothing at all and treating them all as laughter was the only thing left. Two
+things give her the meaning instead:
 
-    {
-      "laugh": "laughing / finds it funny",
-      "bonk": "bonk / light teasing"
-    }
+1. A meaning map, kept in a plain hand-editable file,
+   ``memory/emoji_meanings.json``::
 
-The file is git-ignored (like facts.json), re-read on every reply, and can be
-filled in two ways: by hand in Termux, or with the owner-only commands
-``!emoji <name> = <meaning>`` and ``!emojis`` (which lists every emoji of the
-server with its meaning or none). It is created on the first run and seeded
-only where the emoji's own name states its meaning plainly; everything else is
-left empty on purpose, because a wrong meaning is worse than none.
+       {
+         "_help": "...",
+         "_seeded": ["laugh", "1438772090130923584:emoji_9"],
+         "laugh": "laughing / finds it funny",
+         "1438772090130923584:emoji_9": "gun: mazaak ki dhamki, kisi ko chidhane ke liye"
+       }
 
-An emoji with no meaning in the file is shown to Kristy as "no meaning saved
-yet", with the rule that she uses it only when its own name makes the meaning
-obvious, never as laughter.
+   A key is either a bare emoji name (that meaning everywhere) or
+   ``<guild id>:<name>`` (that meaning only in that server, which is what a
+   generic name like ``emoji_9`` needs). The file is git-ignored like
+   facts.json, re-read on every reply, and filled three ways: seeded from the
+   obvious names and from SERVER_SEEDS below, by hand in Termux, or with the
+   owner-only commands ``!emoji <name> = <meaning>`` and ``!emojis``.
+   ``_seeded`` remembers what was seeded so a meaning the owner deletes never
+   comes back on the next restart.
+
+2. Eyes, for everything still blank. When a message uses a custom emoji with no
+   meaning, ``image_parts()`` fetches that emoji's picture from Discord's CDN
+   (cached per emoji id) and hands it to Gemini alongside the message, so she
+   can read it in context instead of guessing. Only the emojis actually used in
+   that message, at most MAX_EMOJI_IMAGES, and any failure falls back quietly to
+   the name-only list.
 
 Reading a guild's emoji list is a cached attribute in discord.py, so refreshing
 is cheap and never blocks a reply. If the list cannot be read (no permission, a
 DM, an API error), everything falls back to plain emojis and one line is logged.
 """
 
+import base64
 import json
 import logging
 import os
@@ -44,23 +55,31 @@ log = logging.getLogger("kristy.emojis")
 
 MAX_IN_PROMPT = 40        # never more than this many emoji in one prompt
 MAX_PROMPT_CHARS = 900    # ... and never more than this much text
-PROMPT_HARD_CAP = MAX_PROMPT_CHARS + 380   # absolute ceiling, tails included
+PROMPT_HARD_CAP = MAX_PROMPT_CHARS + 900   # absolute ceiling, tails included
 GENERAL_SLOTS = 8         # how many "general" ones ride along even without a match
 CACHE_TTL = 600           # a refresh older than this is treated as stale
 
 MAX_MEANING_CHARS = 120   # one short meaning per emoji
 MAX_MEANINGS = 500        # hard cap on stored entries
-MAX_UNKNOWN_NAMES = 180   # chars of "no meaning saved yet" names in one prompt
+MAX_SEEDED = 800          # hard cap on the _seeded memory
 MAX_LIST_CHARS = 1700     # one !emojis reply before it is split
+
+MAX_EMOJI_IMAGES = 3      # pictures of unknown emojis sent with one reply
+MAX_IMAGE_CACHE = 300     # emoji pictures kept in memory (one fetch each)
+EMOJI_IMAGE_URL = "https://cdn.discordapp.com/emojis/{eid}.png"
+MAX_EMOJI_BYTES = 512 * 1024
 
 MEMORY_DIR = Path(os.getenv("MEMORY_DIR") or (Path(__file__).resolve().parent / "memory"))
 MEANINGS_PATH = MEMORY_DIR / "emoji_meanings.json"
 
 _HELP_KEY = "_help"
-_HELP_LINE = ("emoji name -> meaning. Edit by hand or with !emoji name = meaning. "
-              "An emoji with no entry here is treated as unknown: Kristy uses it only when "
-              "its name makes the meaning obvious, and never assumes it means laughter. "
-              "Keys starting with _ are ignored.")
+_SEEDED_KEY = "_seeded"
+_HELP_LINE = ("emoji name -> meaning. A key is a bare emoji name (that meaning everywhere) "
+              "or <guild id>:<name> for one server only. Edit by hand or with "
+              "!emoji name = meaning. An emoji with no entry here is treated as unknown: "
+              "Kristy uses it only when its name makes the meaning obvious, and never "
+              "assumes it means laughter. _seeded remembers what was seeded already; "
+              "keys starting with _ are never used as meanings.")
 
 _TOKEN_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):(\d{1,25})>")
 _WORD_RE = re.compile(r"[a-z0-9']+")
@@ -70,10 +89,13 @@ _catalog = {}      # guild_id -> {"items": [(name, id, animated)], "at": ts, "ok
 _warned = set()
 
 _mean_lock = threading.Lock()
-_mean_cache = {}   # last good copy of the meanings file
+_mean_cache = {}   # last good copy: {"items": {...}, "seeded": [...]}
 _mean_sig = None   # (mtime_ns, size) of the file version that produced _mean_cache
 _mean_bad_sig = None
-_seeded_once = False
+
+_image_lock = threading.Lock()
+_image_cache = {}  # emoji id -> (bytes, mime) or None
+_image_failed = set()
 
 
 # --- emoji catalogue --------------------------------------------------------
@@ -132,7 +154,7 @@ async def refresh(guild):
     try:
         items = parse_emojis(getattr(guild, "emojis", None))
         store(gid, items)
-        ensure_seeded(items)
+        ensure_seeded(items, guild_id=gid)
         return items
     except Exception as e:
         mark_unavailable(gid, type(e).__name__)
@@ -159,11 +181,11 @@ def token(name, emoji_id, animated=False):
     return f"<{'a' if animated else ''}:{name}:{emoji_id}>"
 
 
-# --- meanings file ----------------------------------------------------------
+# --- meanings ---------------------------------------------------------------
 
 # Only names whose own words state the meaning plainly are seeded. Anything
-# ambiguous (skull, dead, cat, blob, 100, kek, pepe, catjam ...) is left empty
-# on purpose: a wrong meaning is worse than none, and Fazal fills those himself.
+# ambiguous (skull, dead, cat, blob, 100, pepe, catjam ...) is left empty on
+# purpose: a wrong meaning is worse than none.
 SEED_WORDS = {
     "laugh": "laughing / finds it funny",
     "laughing": "laughing / finds it funny",
@@ -237,9 +259,44 @@ SEED_EXACT = {
     "poggers": "hype / impressed",
 }
 
+# Fazal's own server (Gaming Impact): every emoji is named emoji_2 ... emoji_47,
+# so the name says nothing and the picture is all there is. These were read off
+# his screenshots on 2026-12-20 and only where the picture is unmistakable: the
+# Pepe variants, the cat pictures, the gun, the heart and the troll face. The
+# Genshin and anime character emotes are deliberately NOT here - a wrong name is
+# worse than none, and image_parts() lets her look at those when they are used.
+SERVER_SEEDS = {
+    1438772090130923584: {
+        "emoji_2": "sad cat face: confusion/udaasi, jab baat samajh na aaye",
+        "emoji_3": "pepe crying: dukh/sympathy, jab koi buri khabar de",
+        "emoji_5": "cute white kitten: aww/pyaar, jab kuch cute ho",
+        "emoji_6": "pepe thumbs up: approval, jab kisi ki baat sahi lage",
+        "emoji_7": "pepe side-eye: shaak/not impressed, jab kuch bakwas lage",
+        "emoji_8": "pepe wide eyes: shock/surprise, jab kuch unexpected ho",
+        "emoji_9": "gun: mazaak ki dhamki, kisi ko chidhane ke liye",
+        "emoji_10": "dil hug karti ladki: pyaar/affection, lagav dikhane ke liye",
+        "emoji_24": "pepe bored: bore/annoyed, boring baat pe",
+        "emoji_26": "troll face: mazaak mein chidhana/troll karna",
+        "emoji_29": "pepe annoyed: chidh/irritation, jab baat pasand na aaye",
+        "emoji_43": "pepe thumbs up: approval, kisi ka kaam sahi lage to",
+        "emoji_44": "pepe hands on head: oof/stress, kuch gadbad ho jaye to",
+    },
+}
+
 
 def _norm(name):
     return str(name or "").strip().strip(":").strip().lower()[:32]
+
+
+def _norm_key(key):
+    """'emoji_9' -> 'emoji_9'; '1438772090130923584:emoji_9' keeps its scope."""
+    text = str(key or "").strip()
+    if ":" in text:
+        gid, name = text.split(":", 1)
+        gid = gid.strip()
+        if gid.isdigit():
+            return f"{int(gid)}:{_norm(name)}"
+    return _norm(text)
 
 
 def _name_tokens(name):
@@ -273,54 +330,92 @@ def _signature(path):
     return (st.st_mtime_ns, st.st_size)
 
 
-def load_meanings(path=None):
-    """{lowercase name: meaning}. Fail-open: a broken edit keeps the last good copy."""
+def _read_file(path):
+    """(items, seeded) from the JSON file. Raises on anything unusable."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("not a JSON object")
+    items, seeded = {}, []
+    for key, value in raw.items():
+        text_key = str(key)
+        if text_key == _SEEDED_KEY:
+            if isinstance(value, list):
+                seeded = [str(v)[:64] for v in value][:MAX_SEEDED]
+            continue
+        if text_key.startswith("_"):
+            continue
+        name = _norm_key(text_key)
+        if not name or not isinstance(value, str):
+            continue
+        meaning = " ".join(value.split())[:MAX_MEANING_CHARS].strip()
+        if meaning:
+            items[name] = meaning
+        if len(items) >= MAX_MEANINGS:
+            break
+    return items, seeded
+
+
+def _load_state(path=None):
+    """{"items": ..., "seeded": [...]}. Fail-open: a broken edit keeps the last good copy."""
     global _mean_cache, _mean_sig, _mean_bad_sig
     path = Path(path or MEANINGS_PATH)
     sig = _signature(path)
     with _mean_lock:
         if sig is not None and sig == _mean_sig:
-            return dict(_mean_cache)
+            return {"items": dict(_mean_cache.get("items", {})),
+                    "seeded": list(_mean_cache.get("seeded", []))}
         if sig is None:
             _mean_sig = None
-            _mean_cache = {}
-            return {}
+            _mean_cache = {"items": {}, "seeded": []}
+            return {"items": {}, "seeded": []}
         if sig == _mean_bad_sig:
-            return dict(_mean_cache)
-    items = {}
+            return {"items": dict(_mean_cache.get("items", {})),
+                    "seeded": list(_mean_cache.get("seeded", []))}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("not a JSON object")
-        for key, value in raw.items():
-            if str(key).startswith("_"):
-                continue
-            name = _norm(key)
-            if not name or not isinstance(value, str):
-                continue
-            meaning = " ".join(value.split())[:MAX_MEANING_CHARS].strip()
-            if meaning:
-                items[name] = meaning
-            if len(items) >= MAX_MEANINGS:
-                break
+        items, seeded = _read_file(path)
     except Exception as e:
         log.warning("emoji meanings: %s is not readable (%s); keeping the last good copy",
                     path, e)
         with _mean_lock:
             _mean_bad_sig = sig
-            return dict(_mean_cache)
+            return {"items": dict(_mean_cache.get("items", {})),
+                    "seeded": list(_mean_cache.get("seeded", []))}
     with _mean_lock:
         _mean_sig = sig
         _mean_bad_sig = None
-        _mean_cache = items
-    return dict(items)
+        _mean_cache = {"items": items, "seeded": seeded}
+    return {"items": dict(items), "seeded": list(seeded)}
 
 
-def save_meanings(items, path=None):
-    """Write the map atomically, keeping the _help line for hand editing."""
+def load_meanings(path=None):
+    """Every stored entry, scoped keys included."""
+    return _load_state(path)["items"]
+
+
+def load_seeded(path=None):
+    """Keys that were seeded already, so a deleted seed never comes back."""
+    return _load_state(path)["seeded"]
+
+
+def meanings_for(guild_id, path=None):
+    """{name: meaning} as it applies in one guild: scoped entries win over global."""
+    items = load_meanings(path)
+    out = {key: value for key, value in items.items() if ":" not in key}
+    if guild_id is not None:
+        prefix = f"{int(guild_id)}:"
+        for key, value in items.items():
+            if key.startswith(prefix):
+                out[key[len(prefix):]] = value
+    return out
+
+
+def save_meanings(items, path=None, seeded=None):
+    """Write the map atomically, keeping the _help line and the seed memory."""
     path = Path(path or MEANINGS_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {_HELP_KEY: _HELP_LINE}
+    if seeded is None:
+        seeded = load_seeded(path)
+    payload = {_HELP_KEY: _HELP_LINE, _SEEDED_KEY: sorted(set(seeded))}
     for name in sorted(items):
         payload[name] = items[name]
     tmp = path.with_name(path.name + ".tmp")
@@ -329,46 +424,67 @@ def save_meanings(items, path=None):
     global _mean_sig, _mean_cache, _mean_bad_sig
     with _mean_lock:
         _mean_sig = _signature(path)
-        _mean_cache = dict(items)
+        _mean_cache = {"items": dict(items), "seeded": sorted(set(seeded))}
         _mean_bad_sig = None
 
 
-def ensure_seeded(items, path=None):
-    """Create the file on the first run, filling only the obvious names."""
-    global _seeded_once
+def ensure_seeded(items, path=None, guild_id=None):
+    """Create the file, and add any seed it is missing. Returns what was added.
+
+    A seed that is already in the file - or was seeded before and then deleted
+    by the owner - is never written again.
+    """
     path = Path(path or MEANINGS_PATH)
-    if _seeded_once or path.exists():
-        _seeded_once = True
-        return load_meanings(path)
-    seeded = {}
+    state = _load_state(path)
+    existing = state["items"]
+    seeded = set(state["seeded"])
+    added = {}
     for name, _eid, _animated in items or []:
+        key = _norm(name)
         meaning = obvious_meaning(name)
-        if meaning:
-            seeded[_norm(name)] = meaning
-    try:
-        save_meanings(seeded, path)
-        log.info("emoji meanings: created %s with %d obvious meanings (rest left for the owner)",
-                 path, len(seeded))
-    except OSError as e:
-        log.warning("emoji meanings: could not create %s (%s)", path, e)
-        return {}
-    _seeded_once = True
-    return seeded
+        if not meaning or key in existing or key in seeded:
+            continue
+        added[key] = meaning
+        seeded.add(key)
+    if guild_id is not None:
+        for name, meaning in (SERVER_SEEDS.get(int(guild_id)) or {}).items():
+            key = f"{int(guild_id)}:{_norm(name)}"
+            if key in existing or key in seeded:
+                continue
+            added[key] = meaning
+            seeded.add(key)
+    if added or not path.exists():
+        merged = dict(existing)
+        merged.update(added)
+        try:
+            save_meanings(merged, path, seeded=seeded)
+        except OSError as e:
+            log.warning("emoji meanings: could not write %s (%s)", path, e)
+            return {}
+        if added:
+            log.info("emoji meanings: seeded %d entries into %s", len(added), path)
+    return added
 
 
-def set_meaning(name, meaning, path=None):
-    """Add, update or (empty meaning) remove one entry. Returns (status, name)."""
+def set_meaning(name, meaning, path=None, guild_id=None):
+    """Add, update or (empty meaning) remove one entry. Returns (status, key)."""
     key = _norm(name)
     if not key:
         return "invalid", ""
+    if guild_id is not None:
+        key = f"{int(guild_id)}:{key}"
     items = load_meanings(path)
     clean = " ".join((meaning or "").split())[:MAX_MEANING_CHARS].strip()
     if not clean:
-        if key not in items:
+        target = key
+        if target not in items:
+            bare = key.split(":", 1)[-1]
+            target = bare if bare in items else ""
+        if not target:
             return "missing", key
-        items.pop(key)
+        items.pop(target)
         save_meanings(items, path)
-        return "removed", key
+        return "removed", target
     if key not in items and len(items) >= MAX_MEANINGS:
         return "full", key
     status = "updated" if key in items else "added"
@@ -384,7 +500,7 @@ def prompt_block(guild_id, message_text=""):
     items, available = catalog(guild_id)
     if not available or not items:
         return ""
-    meanings = load_meanings()
+    meanings = meanings_for(guild_id)
     words = set(_WORD_RE.findall((message_text or "").lower()))
     scored = []
     for index, (name, eid, animated) in enumerate(items):
@@ -447,11 +563,90 @@ def sanitize(text, guild_id):
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+# --- eyes for the unknown ones ----------------------------------------------
+
+def unknown_used(message_text, guild_id, limit=MAX_EMOJI_IMAGES):
+    """[(name, id)] for the custom emojis used in this text that have no meaning."""
+    meanings = meanings_for(guild_id)
+    out, seen = [], set()
+    for match in _TOKEN_RE.finditer(message_text or ""):
+        name = match.group(1)
+        eid = int(match.group(2))
+        if eid in seen:
+            continue
+        seen.add(eid)
+        if meanings.get(_norm(name)):
+            continue                      # already knows this one
+        out.append((name, eid))
+        if len(out) >= max(0, int(limit)):
+            break
+    return out
+
+
+async def _emoji_image(eid, download):
+    """(bytes, mime) for one emoji picture, fetched once per id."""
+    with _image_lock:
+        if eid in _image_cache:
+            return _image_cache[eid]
+        if eid in _image_failed:
+            return None
+    result = None
+    try:
+        got = await download(EMOJI_IMAGE_URL.format(eid=eid))
+    except Exception as e:
+        log.info("emoji picture fetch failed for %s: %s", eid, e)
+        got = None
+    if got:
+        data, mime = got
+        mime = (mime or "").split(";")[0].strip().lower()
+        if data and len(data) <= MAX_EMOJI_BYTES and mime.startswith("image/") and mime != "image/gif":
+            result = (data, mime)
+    with _image_lock:
+        if len(_image_cache) >= MAX_IMAGE_CACHE:
+            _image_cache.clear()
+        if result is None and len(_image_failed) >= MAX_IMAGE_CACHE:
+            _image_failed.clear()
+        _image_cache[eid] = result
+        if result is None:
+            _image_failed.add(eid)
+    return result
+
+
+async def image_parts(message_text, guild_id, download, limit=MAX_EMOJI_IMAGES):
+    """Gemini parts (a short header plus the pictures) for unknown emojis used here.
+
+    Empty list whenever there is nothing unknown, nothing could be fetched, or
+    anything at all goes wrong: the caller then keeps the name-only behaviour.
+    """
+    try:
+        used = unknown_used(message_text, guild_id, limit)
+    except Exception:
+        return []
+    if not used:
+        return []
+    parts, shown = [], []
+    for name, eid in used:
+        got = await _emoji_image(eid, download)
+        if not got:
+            continue
+        data, mime = got
+        shown.append(name)
+        parts.append({"inline_data": {"mime_type": mime,
+                                      "data": base64.b64encode(data).decode("ascii")}})
+    if not parts:
+        return []
+    header = ("The member used these custom emojis whose meaning is not saved anywhere. The "
+              "pictures follow in this order: " + ", ".join(shown) + ". Look at what each one "
+              "shows and read it in the context of their message. Do not assume any of them "
+              "means laughter.")
+    return [{"text": header}, *parts]
+
+
 # --- Discord commands -------------------------------------------------------
 
 _EMOJI_CMD_RE = re.compile(r"^!emoji\b\s*(.*)$", re.IGNORECASE | re.DOTALL)
-_USAGE = ("Aise likho: `!emoji name = meaning` (jaise `!emoji kekw = laughing hard`). "
-          "Meaning khaali chhod do to hata jayega: `!emoji kekw =`. Poori list: `!emojis`")
+_USAGE = ("Aise likho: `!emoji name = meaning` (jaise `!emoji emoji_9 = gun / dhamki`). "
+          "Meaning khaali chhod do to hata jayega: `!emoji emoji_9 =`. Poori list: `!emojis`")
 
 
 def parse_command(content):
@@ -486,8 +681,8 @@ def _list_reply(guild_id, path=None):
                 "Thodi der baad dobara try karo.")
     if not items:
         return "Is server me abhi koi custom emoji nahi hai."
-    ensure_seeded(items, path)
-    meanings = load_meanings(path)
+    ensure_seeded(items, path, guild_id)
+    meanings = meanings_for(guild_id, path)
     lines, used, shown = [], 0, 0
     for name, _eid, _animated in items:
         meaning = meanings.get(_norm(name), "")
@@ -524,17 +719,18 @@ def _set_reply(payload, guild_id, path=None):
             hint = f" Shayad in me se ek: {', '.join(sorted(close))}." if close else ""
             return (f"Is server me `{key}` naam ka koi emoji nahi mila.{hint} "
                     "Poori list: `!emojis`")
-    else:
+    elif guild_id is not None:
         note = " (server ka emoji list abhi nahi mila, isliye naam check nahi kar payi)"
-    status, stored_key = set_meaning(key, meaning, path)
-    if status == "added":
-        return f"Set \U0001f4dd {stored_key} = {load_meanings(path).get(stored_key, '')}{note}"
-    if status == "updated":
-        return f"Update \U0001f4dd {stored_key} = {load_meanings(path).get(stored_key, '')}{note}"
+    status, stored_key = set_meaning(key, meaning, path, guild_id)
+    shown = stored_key.split(":", 1)[-1]
+    if status in ("added", "updated"):
+        verb = "Set" if status == "added" else "Update"
+        value = load_meanings(path).get(stored_key, "")
+        return f"{verb} \U0001f4dd {shown} = {value}{note}"
     if status == "removed":
-        return f"Hata diya \U0001f5d1\ufe0f {stored_key} (ab iska meaning nahi hai){note}"
+        return f"Hata diya \U0001f5d1\ufe0f {shown} (ab iska meaning nahi hai){note}"
     if status == "missing":
-        return f"`{stored_key}` ka koi meaning save nahi tha, kuch hataya nahi.{note}"
+        return f"`{shown}` ka koi meaning save nahi tha, kuch hataya nahi.{note}"
     if status == "full":
         return f"Meanings full hain ({MAX_MEANINGS}). Pehle kuch `!emoji name =` se hatao."
     return _USAGE

@@ -3870,6 +3870,7 @@ async def _handle_message(message):
         await lock_held.acquire()
         _t_wait = time.monotonic() - _t0  # includes queueing behind another reply
         try:
+            session = await groq_session()
             async with retrying.request_scope(), message.channel.typing():
                 ref_has_image = ref_msg is not None and message_has_image(ref_msg)
                 image_parts = []
@@ -3881,6 +3882,19 @@ async def _handle_message(message):
                     except Exception as e:
                         log.warning("Image collection failed: %s", e)
                         image_parts = []
+                # Custom emojis whose meaning is not in the map: let her look at
+                # the picture instead of guessing what it conveys. Only the ones
+                # used in this message, capped, cached per emoji id, and silent
+                # on any failure (the name-only list is still in the prompt).
+                if GEMINI_API_KEY:
+                    try:
+                        _emoji_pics = await server_emojis.image_parts(
+                            content, getattr(message.guild, "id", None),
+                            download=lambda url: _download_image(session, url))
+                        if _emoji_pics:
+                            image_parts = list(image_parts) + _emoji_pics
+                    except Exception as e:
+                        log.warning("Emoji picture parts failed: %s", e)
                 _t_prep = time.monotonic()  # reference/image fetch done; brain starts
                 try:
                     if looks_like_search(content):
