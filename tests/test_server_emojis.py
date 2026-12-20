@@ -78,7 +78,7 @@ class PromptBlock(unittest.TestCase):
         block = se.prompt_block(7, 'emoji_7 bhejo')
         lines = [line for line in block.splitlines() if line.startswith('- ')]
         self.assertLessEqual(len(lines), se.MAX_IN_PROMPT)
-        self.assertLessEqual(len(block), se.MAX_PROMPT_CHARS + 400)
+        self.assertLessEqual(len(block), se.PROMPT_HARD_CAP)
         self.assertIn('custom emojis hain is server me', block)   # says the rest exist
         self.assertTrue(lines[0].startswith('- emoji_7'), block)  # the relevant one first
 

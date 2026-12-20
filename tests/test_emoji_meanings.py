@@ -6,6 +6,7 @@ live in an owner-editable file that she reads like facts: seeded only where a
 name states its meaning plainly, filled with !emoji, listed with !emojis, and
 "unknown" for everything else - never assumed to mean laughter.
 """
+import asyncio
 import json
 import os
 import tempfile
@@ -215,6 +216,151 @@ class Commands(unittest.TestCase):
     def test_dm_has_no_server_emojis(self):
         reply = se.handle_command("emojis", "", None, self.path)
         self.assertIn("server channel", reply)
+
+
+class ScopedMeanings(unittest.TestCase):
+    """A generic name like emoji_9 only means something inside one server."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+
+    def test_scoped_entry_applies_in_its_server_only(self):
+        se.set_meaning("emoji_9", "gun / joking dhamki", self.path, guild_id=111)
+        self.assertEqual(se.meanings_for(111, self.path)["emoji_9"], "gun / joking dhamki")
+        self.assertNotIn("emoji_9", se.meanings_for(222, self.path))
+        self.assertEqual(se.load_meanings(self.path), {"111:emoji_9": "gun / joking dhamki"})
+
+    def test_scoped_entry_wins_over_a_global_one(self):
+        se.save_meanings({"emoji_9": "global guess", "111:emoji_9": "this server only"},
+                         self.path)
+        self.assertEqual(se.meanings_for(111, self.path)["emoji_9"], "this server only")
+        self.assertEqual(se.meanings_for(222, self.path)["emoji_9"], "global guess")
+
+    def test_the_server_seeds_land_only_where_they_belong(self):
+        items = [("emoji_9", 1, False), ("emoji_5", 2, False), ("laugh", 3, False)]
+        added = se.ensure_seeded(items, self.path, guild_id=1438772090130923584)
+        self.assertIn("1438772090130923584:emoji_9", added)
+        self.assertIn("laugh", added)                      # the name-based seed
+        self.assertIn("gun", se.meanings_for(1438772090130923584, self.path)["emoji_9"])
+        self.assertIn("dhamki", se.meanings_for(1438772090130923584, self.path)["emoji_9"])
+        self.assertNotIn("emoji_9", se.meanings_for(999, self.path))
+
+    def test_a_deleted_seed_never_comes_back(self):
+        items = [("emoji_9", 1, False)]
+        se.ensure_seeded(items, self.path, guild_id=1438772090130923584)
+        se.set_meaning("emoji_9", "", self.path, guild_id=1438772090130923584)
+        self.assertNotIn("emoji_9", se.meanings_for(1438772090130923584, self.path))
+        added = se.ensure_seeded(items, self.path, guild_id=1438772090130923584)
+        self.assertEqual(added, {})                        # remembered as seeded, left deleted
+        self.assertNotIn("emoji_9", se.meanings_for(1438772090130923584, self.path))
+
+    def test_a_hand_added_scoped_entry_is_kept(self):
+        se.save_meanings({"111:catjam": "a cat dancing"}, self.path)
+        se.ensure_seeded([("catjam", 1, False)], self.path, guild_id=111)
+        self.assertEqual(se.meanings_for(111, self.path)["catjam"], "a cat dancing")
+
+
+def run(coro):
+    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+
+
+class UnknownUsed(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._image_cache.clear()
+        se._image_failed.clear()
+        self._saved_path = se.MEANINGS_PATH
+        se.MEANINGS_PATH = self.path
+
+    def tearDown(self):
+        se.MEANINGS_PATH = self._saved_path
+        self._tmp.cleanup()
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._image_cache.clear()
+        se._image_failed.clear()
+
+    def test_only_the_unknown_ones_used_here(self):
+        se.store(7, [("emoji_9", 900, False), ("emoji_5", 500, False), ("laugh", 100, False)])
+        se.save_meanings({"1438772090130923584:emoji_9": "gun", "laugh": "laughing"}, self.path)
+        text = "ye dekho <:emoji_9:900> aur <:laugh:100> aur <:emoji_5:500>"
+        # in his server the scoped meaning applies, so emoji_9 needs no picture
+        self.assertEqual(se.unknown_used(text, 1438772090130923584), [("emoji_5", 500)])
+        # in any other server that scoped meaning says nothing about its emoji_9
+        self.assertEqual(se.unknown_used(text, 7), [("emoji_9", 900), ("emoji_5", 500)])
+
+    def test_duplicates_and_the_cap(self):
+        se.store(7, [])
+        text = " ".join(f"<:e{i}:{i}>" for i in range(10)) + " <:e0:0>"
+        used = se.unknown_used(text, 7, limit=3)
+        self.assertEqual(len(used), 3)
+        self.assertEqual(len({eid for _n, eid in used}), 3)
+
+    def test_pictures_are_named_in_order_and_fetched_once(self):
+        se.store(7, [])
+        calls = []
+
+        async def download(url):
+            calls.append(url)
+            return b"\x89PNG" + url.encode(), "image/png"
+
+        parts = run(se.image_parts("<:emoji_9:900> aur <:emoji_5:500>", 7, download))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("emoji_9, emoji_5", parts[0]["text"])
+        self.assertIn("Do not assume any of them means laughter", parts[0]["text"])
+        self.assertEqual(len(parts[1]["inline_data"]["data"]) > 0, True)
+        self.assertEqual(parts[1]["inline_data"]["mime_type"], "image/png")
+        # the second reply reuses the cache
+        run(se.image_parts("<:emoji_9:900>", 7, download))
+        self.assertEqual(len(calls), 2)
+
+    def test_a_failed_fetch_falls_back_to_nothing(self):
+        se.store(7, [])
+
+        async def download(url):
+            return None
+
+        self.assertEqual(run(se.image_parts("<:emoji_9:900>", 7, download)), [])
+
+    def test_a_known_emoji_sends_no_picture(self):
+        se.store(7, [("emoji_9", 900, False)])
+        se.save_meanings({"1438772090130923584:emoji_9": "gun"}, self.path)
+
+        async def download(url):
+            raise AssertionError("no fetch for a known emoji")
+
+        self.assertEqual(run(se.image_parts("<:emoji_9:900>", 1438772090130923584, download)), [])
+
+    def test_a_gif_answer_is_refused(self):
+        se.store(7, [])
+
+        async def download(url):
+            return b"GIF89a", "image/gif"
+
+        self.assertEqual(run(se.image_parts("<:emoji_9:900>", 7, download)), [])
 
 
 if __name__ == "__main__":
