@@ -51,6 +51,7 @@ import diary
 import facts
 import creator_persona
 import server_emojis
+import voice_notes
 import gif_media
 import presence_roast
 import chaos
@@ -486,7 +487,9 @@ def describe_media(message):
     bits = []
     for att in getattr(message, "attachments", None) or []:
         mime = (getattr(att, "content_type", "") or "").lower()
-        if mime.startswith("image/"):
+        if voice_notes.is_voice_note(att):
+            bits.append("[voice note]")
+        elif mime.startswith("image/"):
             bits.append("[image]")
         elif mime.startswith("video/"):
             bits.append("[video]")
@@ -573,6 +576,9 @@ def describe_message_note(msg):
     if getattr(author, "bot", False):
         name += " (bot)"
     text = stored_text(msg, getattr(msg, "content", ""))
+    heard = voice_notes.cached_transcript(msg)   # only when already transcribed this session
+    if heard:
+        text = f"{text} [voice note transcript: {heard}]".strip()
     sticker_note = describe_stickers(msg)
     if sticker_note:
         text = f"{text} {sticker_note}".strip()
@@ -3493,6 +3499,32 @@ async def handle_facts_command(message, command):
                             allowed_mentions=discord.AllowedMentions.none())
 
 
+async def handle_emoji_command(message, command):
+    """!emojis / !emoji <name> = <meaning>: owner-only, pure code, no AI call.
+
+    The meanings live in memory/emoji_meanings.json (see server_emojis.py) and
+    are re-read on every request, so a change here - or a hand edit of the file
+    in Termux - applies to the very next message with no restart.
+    """
+    name, payload = command
+    if not is_bot_owner(message.author):
+        await message.reply("Ye command sirf bot owner ke liye hai.", mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+        return
+    guild = getattr(message, "guild", None)
+    if name == "emojis" and guild is not None:
+        # a fresh list, so the reply is never built from an empty cache
+        try:
+            await server_emojis.refresh(guild)
+        except Exception:
+            log.warning("Emoji refresh before !emojis failed", exc_info=True)
+    reply = await asyncio.to_thread(server_emojis.handle_command, name, payload,
+                                    getattr(guild, "id", None))
+    for chunk in chunk_reply(reply):
+        await message.reply(chunk, mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+
+
 @client.event
 async def on_message(message):
     """Entry point for every message: waits its turn in the one queue.
@@ -3539,10 +3571,30 @@ async def _handle_message(message):
     if facts_command:
         await handle_facts_command(message, facts_command)
         return
+    emoji_command = server_emojis.parse_command(content)
+    if emoji_command:
+        await handle_emoji_command(message, emoji_command)
+        return
 
     # Kristy otherwise only responds in server channels.
     if not message.guild:
         return
+
+    # A Discord voice message is an audio attachment with no text. It is
+    # understood like a typed message: transcribed once through the same Gemini
+    # key (see voice_notes.py), then folded into `content`, so the speaker, the
+    # reply context, mentions, actions and memory all work exactly as usual.
+    voice_state = None
+    if voice_notes.has_voice_note(message):
+        try:
+            _session = await groq_session()
+            content, voice_state = await voice_notes.attach_note(
+                message, content,
+                download=lambda url: _download_image(_session, url),
+                generate=gemini_generate)
+        except Exception as e:
+            log.warning("Voice note handling failed: %s", e)
+            voice_state = {"status": "failed", "detail": ""}
 
     if content:
         stored = f"{reply_hint(message)} {stored_text(message, content)}".strip()[:300]
@@ -3772,6 +3824,10 @@ async def _handle_message(message):
         # gf_mode.USER_IDS gets a warmer register from her; everyone else and
         # every other topic keeps the normal persona.
         extra = (gf_mode.persona_note(user_id, speaker) + extra).strip()
+
+        # a voice note that could not be heard: she is told plainly, so she can
+        # never answer with invented words
+        extra = (voice_notes.system_note(voice_state) + extra).strip()
 
         extra = (extra + f"\nCURRENT REQUEST: {speaker} (and only they) asked: \"{content[:400]}\". "
                          "Answer their message. Other people's lines in the chat are context, "
