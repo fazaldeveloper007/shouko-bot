@@ -3500,11 +3500,13 @@ async def handle_facts_command(message, command):
 
 
 async def handle_emoji_command(message, command):
-    """!emojis / !emoji <name> = <meaning>: owner-only, pure code, no AI call.
+    """!emojis / !emoji <name> = <meaning> / !emojilabel: owner-only.
 
     The meanings live in memory/emoji_meanings.json (see server_emojis.py) and
     are re-read on every request, so a change here - or a hand edit of the file
-    in Termux - applies to the very next message with no restart.
+    in Termux - applies to the very next message with no restart. Listing and
+    setting are pure code with no AI call; only !emojilabel asks the model, and
+    run_emoji_label() below handles that one.
     """
     name, payload = command
     if not is_bot_owner(message.author):
@@ -3512,6 +3514,9 @@ async def handle_emoji_command(message, command):
                             allowed_mentions=discord.AllowedMentions.none())
         return
     guild = getattr(message, "guild", None)
+    if name == "emojilabel":
+        await run_emoji_label(message, payload, guild)
+        return
     if name == "emojis" and guild is not None:
         # a fresh list, so the reply is never built from an empty cache
         try:
@@ -3521,6 +3526,51 @@ async def handle_emoji_command(message, command):
     reply = await asyncio.to_thread(server_emojis.handle_command, name, payload,
                                     getattr(guild, "id", None))
     for chunk in chunk_reply(reply):
+        await message.reply(chunk, mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+
+
+async def run_emoji_label(message, payload, guild):
+    """!emojilabel: one-time pass that asks the model what the blank emojis show.
+
+    A handful per run (EMOJI_LABEL_BATCH, 10 by default) so it stays inside the
+    free Gemini quota; the next run picks up the rest. Anything it cannot
+    identify stays blank and is remembered as tried, so it is not paid for
+    twice. Owner-only, and every entry it writes is marked auto in the file.
+    """
+    if guild is None:
+        await message.reply("Ye command kisi server channel me chalao, DM me server ke emojis "
+                            "nahi dikh sakte.", mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+        return
+    if not GEMINI_API_KEY:
+        await message.reply("Emoji label karne ke liye GEMINI_API_KEY chahiye (abhi set nahi hai).",
+                            mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        return
+    try:
+        await server_emojis.refresh(guild)
+    except Exception:
+        log.warning("Emoji refresh before !emojilabel failed", exc_info=True)
+    items, available = server_emojis.catalog(getattr(guild, "id", None))
+    if not available or not items:
+        await message.reply("Is server ka emoji list abhi padh nahi payi (permission ya API "
+                            "issue). Thodi der baad dobara try karo.", mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+        return
+    retry = (payload or "").strip().casefold() in ("retry", "all", "dobara", "phir")
+    session = await groq_session()
+    try:
+        async with message.channel.typing():
+            report = await server_emojis.label_unknown(
+                getattr(guild, "id", None), items,
+                download=lambda url: _download_image(session, url),
+                generate=gemini_generate, retry=retry)
+    except Exception as e:
+        log.warning("Emoji labelling failed: %s", e)
+        await message.reply("Label karte waqt kuch gadbad ho gayi, kuch nahi badla. Dobara try karo.",
+                            mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        return
+    for chunk in chunk_reply(server_emojis.format_label_report(report)):
         await message.reply(chunk, mention_author=False,
                             allowed_mentions=discord.AllowedMentions.none())
 

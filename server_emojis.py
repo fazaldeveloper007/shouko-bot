@@ -65,6 +65,19 @@ MAX_SEEDED = 800          # hard cap on the _seeded memory
 MAX_LIST_CHARS = 1700     # one !emojis reply before it is split
 
 MAX_EMOJI_IMAGES = 3      # pictures of unknown emojis sent with one reply
+MAX_LABEL_BATCH = max(1, min(25, int(os.getenv("EMOJI_LABEL_BATCH") or 10)))
+LABEL_PROMPT = (
+    "This picture is a Discord custom emoji from a Genshin Impact server: a small "
+    "character face, usually a Genshin Impact or anime character.\n"
+    "Answer with exactly two short lines and nothing else.\n"
+    "Line 1: the character's name, only if you are sure who it is. If you are not "
+    "sure, or it is not a recognisable character, write exactly: unknown\n"
+    "Line 2: a short neutral description of the expression and the kind of moment it "
+    "fits, at most 12 words, Hinglish allowed (example: serious/deadpan, jab koi "
+    "bakwas baat kare).\n"
+    "Never guess a character you are not sure about, and never describe it as laughter "
+    "unless the face is clearly laughing."
+)
 MAX_IMAGE_CACHE = 300     # emoji pictures kept in memory (one fetch each)
 EMOJI_IMAGE_URL = "https://cdn.discordapp.com/emojis/{eid}.png"
 MAX_EMOJI_BYTES = 512 * 1024
@@ -74,12 +87,16 @@ MEANINGS_PATH = MEMORY_DIR / "emoji_meanings.json"
 
 _HELP_KEY = "_help"
 _SEEDED_KEY = "_seeded"
+_AUTO_KEY = "_auto"
+_UNKNOWN_KEY = "_unknown"
 _HELP_LINE = ("emoji name -> meaning. A key is a bare emoji name (that meaning everywhere) "
               "or <guild id>:<name> for one server only. Edit by hand or with "
               "!emoji name = meaning. An emoji with no entry here is treated as unknown: "
               "Kristy uses it only when its name makes the meaning obvious, and never "
-              "assumes it means laughter. _seeded remembers what was seeded already; "
-              "keys starting with _ are never used as meanings.")
+              "assumes it means laughter. _seeded remembers what was seeded already, _auto "
+              "lists the entries !emojilabel wrote (rewrite one with !emoji and it becomes "
+              "yours), _unknown lists the ones it could not identify. Keys starting with _ "
+              "are never used as meanings.")
 
 _TOKEN_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):(\d{1,25})>")
 _WORD_RE = re.compile(r"[a-z0-9']+")
@@ -331,16 +348,22 @@ def _signature(path):
 
 
 def _read_file(path):
-    """(items, seeded) from the JSON file. Raises on anything unusable."""
+    """{"items", "seeded", "auto", "unknown"} from the JSON file. Raises on bad data."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("not a JSON object")
-    items, seeded = {}, []
+    items, seeded, auto, unknown = {}, [], [], []
     for key, value in raw.items():
         text_key = str(key)
-        if text_key == _SEEDED_KEY:
-            if isinstance(value, list):
-                seeded = [str(v)[:64] for v in value][:MAX_SEEDED]
+        if text_key in (_SEEDED_KEY, _AUTO_KEY, _UNKNOWN_KEY):
+            cleaned = [_norm_key(v) for v in value if str(v).strip()][:MAX_SEEDED] \
+                if isinstance(value, list) else []
+            if text_key == _SEEDED_KEY:
+                seeded = cleaned
+            elif text_key == _AUTO_KEY:
+                auto = cleaned
+            else:
+                unknown = cleaned
             continue
         if text_key.startswith("_"):
             continue
@@ -352,39 +375,47 @@ def _read_file(path):
             items[name] = meaning
         if len(items) >= MAX_MEANINGS:
             break
-    return items, seeded
+    return {"items": items, "seeded": seeded, "auto": auto, "unknown": unknown}
+
+
+def _empty_state():
+    return {"items": {}, "seeded": [], "auto": [], "unknown": []}
+
+
+def _copy_state(state):
+    return {"items": dict(state.get("items") or {}),
+            "seeded": list(state.get("seeded") or []),
+            "auto": list(state.get("auto") or []),
+            "unknown": list(state.get("unknown") or [])}
 
 
 def _load_state(path=None):
-    """{"items": ..., "seeded": [...]}. Fail-open: a broken edit keeps the last good copy."""
+    """{"items", "seeded", "auto", "unknown"}. Fail-open: a broken edit keeps the last good copy."""
     global _mean_cache, _mean_sig, _mean_bad_sig
     path = Path(path or MEANINGS_PATH)
     sig = _signature(path)
     with _mean_lock:
         if sig is not None and sig == _mean_sig:
-            return {"items": dict(_mean_cache.get("items", {})),
-                    "seeded": list(_mean_cache.get("seeded", []))}
+            return _copy_state(_mean_cache)
         if sig is None:
             _mean_sig = None
-            _mean_cache = {"items": {}, "seeded": []}
-            return {"items": {}, "seeded": []}
+            _mean_cache = _empty_state()
+            return _copy_state(_mean_cache)
         if sig == _mean_bad_sig:
-            return {"items": dict(_mean_cache.get("items", {})),
-                    "seeded": list(_mean_cache.get("seeded", []))}
+            return _copy_state(_mean_cache)
     try:
-        items, seeded = _read_file(path)
+        state = _read_file(path)
     except Exception as e:
         log.warning("emoji meanings: %s is not readable (%s); keeping the last good copy",
                     path, e)
         with _mean_lock:
             _mean_bad_sig = sig
-            return {"items": dict(_mean_cache.get("items", {})),
-                    "seeded": list(_mean_cache.get("seeded", []))}
+            return _copy_state(_mean_cache)
     with _mean_lock:
         _mean_sig = sig
         _mean_bad_sig = None
-        _mean_cache = {"items": items, "seeded": seeded}
-    return {"items": dict(items), "seeded": list(seeded)}
+        _mean_cache = _copy_state(state)
+    return _copy_state(state)
 
 
 def load_meanings(path=None):
@@ -395,6 +426,11 @@ def load_meanings(path=None):
 def load_seeded(path=None):
     """Keys that were seeded already, so a deleted seed never comes back."""
     return _load_state(path)["seeded"]
+
+
+def load_auto(path=None):
+    """Keys !emojilabel wrote, so they can be told apart from the owner's own."""
+    return _load_state(path)["auto"]
 
 
 def meanings_for(guild_id, path=None):
@@ -409,13 +445,24 @@ def meanings_for(guild_id, path=None):
     return out
 
 
-def save_meanings(items, path=None, seeded=None):
-    """Write the map atomically, keeping the _help line and the seed memory."""
+def save_meanings(items, path=None, seeded=None, auto=None, unknown=None):
+    """Write the map atomically, keeping the _help line and the bookkeeping lists."""
     path = Path(path or MEANINGS_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if seeded is None:
-        seeded = load_seeded(path)
-    payload = {_HELP_KEY: _HELP_LINE, _SEEDED_KEY: sorted(set(seeded))}
+    if seeded is None or auto is None or unknown is None:
+        current = _load_state(path)
+        if seeded is None:
+            seeded = current["seeded"]
+        if auto is None:
+            auto = current["auto"]
+        if unknown is None:
+            unknown = current["unknown"]
+    auto = sorted({key for key in auto if key in items})
+    unknown = sorted({key for key in unknown if key not in items})
+    payload = {_HELP_KEY: _HELP_LINE,
+               _SEEDED_KEY: sorted(set(seeded)),
+               _AUTO_KEY: auto,
+               _UNKNOWN_KEY: unknown}
     for name in sorted(items):
         payload[name] = items[name]
     tmp = path.with_name(path.name + ".tmp")
@@ -424,7 +471,8 @@ def save_meanings(items, path=None, seeded=None):
     global _mean_sig, _mean_cache, _mean_bad_sig
     with _mean_lock:
         _mean_sig = _signature(path)
-        _mean_cache = {"items": dict(items), "seeded": sorted(set(seeded))}
+        _mean_cache = {"items": dict(items), "seeded": sorted(set(seeded)),
+                       "auto": auto, "unknown": unknown}
         _mean_bad_sig = None
 
 
@@ -457,7 +505,8 @@ def ensure_seeded(items, path=None, guild_id=None):
         merged = dict(existing)
         merged.update(added)
         try:
-            save_meanings(merged, path, seeded=seeded)
+            save_meanings(merged, path, seeded=seeded,
+                          auto=state["auto"], unknown=state["unknown"])
         except OSError as e:
             log.warning("emoji meanings: could not write %s (%s)", path, e)
             return {}
@@ -483,13 +532,19 @@ def set_meaning(name, meaning, path=None, guild_id=None):
         if not target:
             return "missing", key
         items.pop(target)
-        save_meanings(items, path)
+        state = _load_state(path)
+        auto = [k for k in state["auto"] if k != target]
+        unknown = [k for k in state["unknown"] if k != target]
+        save_meanings(items, path, seeded=state["seeded"], auto=auto, unknown=unknown)
         return "removed", target
     if key not in items and len(items) >= MAX_MEANINGS:
         return "full", key
     status = "updated" if key in items else "added"
     items[key] = clean
-    save_meanings(items, path)
+    state = _load_state(path)
+    auto = [k for k in state["auto"] if k != key]      # his own words now, not the model's
+    unknown = [k for k in state["unknown"] if k != key]
+    save_meanings(items, path, seeded=state["seeded"], auto=auto, unknown=unknown)
     return status, key
 
 
@@ -642,6 +697,137 @@ async def image_parts(message_text, guild_id, download, limit=MAX_EMOJI_IMAGES):
     return [{"text": header}, *parts]
 
 
+# --- one-time auto-labelling of the blanks --------------------------------
+
+def _reply_text(data):
+    """Text of the first non-thought part of a generateContent response."""
+    try:
+        candidate = (data or {}).get("candidates", [{}])[0]
+        parts = (candidate.get("content") or {}).get("parts") or []
+        return "".join(p.get("text", "") for p in parts
+                       if isinstance(p, dict) and not p.get("thought")).strip()
+    except (AttributeError, IndexError, TypeError):
+        return ""
+
+
+def label_lines(text):
+    """(character, meaning) from the model's two lines; ("", "") when it is unsure."""
+    lines = [line.strip(" -*\u2022\t") for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return "", ""
+    first = lines[0]
+    low = first.casefold()
+    if ("unknown" in low or "not sure" in low or "can't tell" in low
+            or "cannot tell" in low or "pata nahi" in low):
+        return "", ""
+    name = re.sub(r"^(character|name|answer)\s*[:\-]\s*", "", first, flags=re.IGNORECASE)
+    name = " ".join(name.strip(" .\"'").split())
+    if not name or len(name) < 2 or len(name.split()) > 5:
+        return "", ""            # a sentence, not a character name: treat as unsure
+    name = name[:40]
+    meaning = ""
+    if len(lines) > 1:
+        meaning = re.sub(r"^(meaning|mood|expression)\s*[:\-]\s*", "", lines[1],
+                         flags=re.IGNORECASE)
+        meaning = " ".join(meaning.split())[:MAX_MEANING_CHARS - len(name) - 2]
+    return name, meaning
+
+
+async def label_unknown(guild_id, items, download, generate, limit=None, retry=False, path=None):
+    """Ask the model what each unlabelled emoji shows, a few per run.
+
+    One API call per emoji, so a run stays inside the free quota; the ones it
+    cannot identify stay blank and are remembered as tried, so the next run
+    does not spend quota on them again unless the owner asks for a retry.
+    """
+    limit = max(1, min(25, int(limit or MAX_LABEL_BATCH)))
+    state = _load_state(path)
+    items_now = dict(state["items"])
+    auto = set(state["auto"])
+    unknown = set() if retry else set(state["unknown"])
+    meanings = meanings_for(guild_id, path)
+    todo = []
+    for name, eid, _animated in items or []:
+        key = _norm(name)
+        if not key or meanings.get(key):
+            continue
+        scoped = f"{int(guild_id)}:{key}"
+        if scoped in unknown:
+            continue
+        todo.append((key, eid))
+        if len(todo) >= limit:
+            break
+    report = {"batch": len(todo), "labelled": [], "unknown": [], "failed": [],
+              "left": 0, "retry": bool(retry)}
+    for key, eid in todo:
+        got = await _emoji_image(eid, download)
+        if not got:
+            report["failed"].append(key)
+            continue
+        data, mime = got
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": LABEL_PROMPT},
+                    {"inline_data": {"mime_type": mime,
+                                     "data": base64.b64encode(data).decode("ascii")}},
+                ],
+            }],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 200},
+        }
+        try:
+            data_out = await generate(payload)
+        except Exception as e:
+            log.warning("emoji label call failed for %s: %s", key, e)
+            report["failed"].append(key)
+            continue
+        character, meaning = label_lines(_reply_text(data_out))
+        scoped = f"{int(guild_id)}:{key}"
+        if not character:
+            report["unknown"].append(key)
+            unknown.add(scoped)
+            continue
+        value = (f"{character}: {meaning}" if meaning else character)[:MAX_MEANING_CHARS]
+        items_now[scoped] = value
+        auto.add(scoped)
+        unknown.discard(scoped)
+        report["labelled"].append((key, value))
+    if report["labelled"] or report["unknown"]:
+        save_meanings(items_now, path, seeded=state["seeded"], auto=auto, unknown=unknown)
+    after = meanings_for(guild_id, path)
+    report["left"] = sum(1 for name, _e, _a in items or [] if not after.get(_norm(name)))
+    return report
+
+
+def format_label_report(report):
+    """The reply text for one !emojilabel run: what it wrote, what it did not."""
+    report = report or {}
+    if not report.get("batch"):
+        return ("Koi emoji label karne ko bacha nahi hai. `!emojis` se dekh lo. "
+                "(Jo identify nahi ho paye unhe dobara try karne ke liye: `!emojilabel retry`)")
+    parts = []
+    labelled = report.get("labelled") or []
+    if labelled:
+        lines = [f"- {key} = {value}" for key, value in labelled[:12]]
+        parts.append(f"{len(labelled)} emoji label kiye:\n" + "\n".join(lines))
+    else:
+        parts.append("Is batch me koi emoji identify nahi hua.")
+    if report.get("unknown"):
+        parts.append(f"{len(report['unknown'])} identify nahi ho paye, khaali chhode: "
+                     + ", ".join(report["unknown"][:12]))
+    if report.get("failed"):
+        parts.append(f"{len(report['failed'])} ki picture nahi mili, dobara try hoga: "
+                     + ", ".join(report["failed"][:12]))
+    if report.get("left"):
+        parts.append(f"Abhi {report['left']} emoji bache hain. Dobara `!emojilabel` chalao.")
+    else:
+        parts.append("Sab cover ho gaya. `!emojis` se check kar lo.")
+    parts.append("Auto-written entries file me `_auto` ke neeche hain; kisi ko badalna ho to "
+                 "`!emoji name = meaning`, wahi entry tumhari ho jayegi.")
+    return "\n".join(parts)
+
+
 # --- Discord commands -------------------------------------------------------
 
 _EMOJI_CMD_RE = re.compile(r"^!emoji\b\s*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -657,6 +843,8 @@ def parse_command(content):
     low = text.casefold()
     if low in ("!emojis", "!emoji list"):
         return ("emojis", "")
+    if low.startswith("!emojilabel"):
+        return ("emojilabel", text[len("!emojilabel"):].strip())
     m = _EMOJI_CMD_RE.match(text)
     if m:
         return ("emoji", m.group(1).strip())
@@ -669,6 +857,10 @@ def handle_command(name, payload="", guild_id=None, path=None):
         return _list_reply(guild_id, path)
     if name == "emoji":
         return _set_reply(payload, guild_id, path)
+    if name == "emojilabel":
+        # bot.py runs this one itself (it needs the model and the CDN)
+        return ("Ye command bot ke andar chalti hai. Agar ye message dikhe to "
+                "`!emojilabel` dobara try karo.")
     return "Samajh nahi aaya. `!emojis` se list dekho, `!emoji name = meaning` se meaning save karo."
 
 
@@ -683,10 +875,15 @@ def _list_reply(guild_id, path=None):
         return "Is server me abhi koi custom emoji nahi hai."
     ensure_seeded(items, path, guild_id)
     meanings = meanings_for(guild_id, path)
+    auto = set(load_auto(path))
     lines, used, shown = [], 0, 0
     for name, _eid, _animated in items:
         meaning = meanings.get(_norm(name), "")
-        line = f"- {name}: {meaning}" if meaning else f"- {name}: (meaning nahi set)"
+        if meaning:
+            mark = " (auto)" if f"{int(guild_id)}:{_norm(name)}" in auto else ""
+            line = f"- {name}: {meaning}{mark}"
+        else:
+            line = f"- {name}: (meaning nahi set)"
         if used + len(line) + 1 > MAX_LIST_CHARS:
             break
         lines.append(line)
