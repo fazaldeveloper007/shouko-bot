@@ -1,0 +1,220 @@
+"""Custom emoji meanings (Fazal, 2026-12-20).
+
+He reported that Kristy copies server emojis without knowing them and treats
+every one as laughter. The emoji list she gets is names only, so the meanings
+live in an owner-editable file that she reads like facts: seeded only where a
+name states its meaning plainly, filled with !emoji, listed with !emojis, and
+"unknown" for everything else - never assumed to mean laughter.
+"""
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import server_emojis as se
+
+
+def items(*names):
+    return [(name, 100000000000000000 + i, False) for i, name in enumerate(names)]
+
+
+class ObviousNames(unittest.TestCase):
+    def test_a_name_that_states_its_meaning_is_seeded(self):
+        self.assertEqual(se.obvious_meaning("laugh"), "laughing / finds it funny")
+        self.assertEqual(se.obvious_meaning("sad_cat"), "sad")
+        self.assertEqual(se.obvious_meaning("heart_red"), "love / affection")
+        self.assertEqual(se.obvious_meaning("kekw"), "laughing")
+        self.assertEqual(se.obvious_meaning("cryingPepe"), "crying / sad")
+
+    def test_ambiguous_names_stay_empty(self):
+        for name in ("catjam", "blob", "pepe", "skull", "dead", "100", "omegalul_no", "nyaon"):
+            self.assertIsNone(se.obvious_meaning(name), name)
+
+    def test_two_meanings_in_one_name_is_not_obvious(self):
+        self.assertIsNone(se.obvious_meaning("laugh_cry"))
+        self.assertIsNone(se.obvious_meaning("angry_love"))
+
+
+class MeaningsFile(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._seeded_once = False
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._seeded_once = False
+
+    def test_first_run_seeds_only_the_obvious_ones(self):
+        seeded = se.ensure_seeded(items("laugh", "catjam", "heart_red", "bonk"), self.path)
+        self.assertEqual(set(seeded), {"laugh", "heart_red", "bonk"})
+        on_disk = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIn("_help", on_disk)          # hand-editing instructions stay in the file
+        self.assertEqual(on_disk["laugh"], "laughing / finds it funny")
+        self.assertNotIn("catjam", on_disk)      # left for Fazal on purpose
+        self.assertEqual(se.load_meanings(self.path)["bonk"], "bonk / light teasing")
+
+    def test_hand_edit_is_picked_up_without_a_restart(self):
+        se.ensure_seeded(items("laugh"), self.path)
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw["catjam"] = "a cat dancing to music"
+        raw["laugh"] = "laughing hard"
+        self.path.write_text(json.dumps(raw), encoding="utf-8")
+        meanings = se.load_meanings(self.path)
+        self.assertEqual(meanings["catjam"], "a cat dancing to music")
+        self.assertEqual(meanings["laugh"], "laughing hard")
+
+    def test_a_broken_hand_edit_keeps_the_last_good_copy(self):
+        se.ensure_seeded(items("laugh"), self.path)
+        self.assertIn("laugh", se.load_meanings(self.path))
+        self.path.write_text("{not json", encoding="utf-8")
+        self.assertIn("laugh", se.load_meanings(self.path))   # no crash, no wipe
+
+    def test_set_update_remove(self):
+        se.ensure_seeded(items("catjam"), self.path)
+        status, key = se.set_meaning("catjam", "a cat dancing", self.path)
+        self.assertEqual((status, key), ("added", "catjam"))
+        self.assertEqual(se.load_meanings(self.path)["catjam"], "a cat dancing")
+        status, _ = se.set_meaning("catjam", "a cat vibing", self.path)
+        self.assertEqual(status, "updated")
+        self.assertEqual(se.load_meanings(self.path)["catjam"], "a cat vibing")
+        status, _ = se.set_meaning("catjam", "", self.path)
+        self.assertEqual(status, "removed")
+        self.assertNotIn("catjam", se.load_meanings(self.path))
+
+    def test_meaning_is_cleaned_and_capped(self):
+        se.ensure_seeded(items("catjam"), self.path)
+        se.set_meaning(":CatJam:", "  a   cat\ndancing  ", self.path)
+        self.assertEqual(se.load_meanings(self.path)["catjam"], "a cat dancing")
+        se.set_meaning("long", "x" * 400, self.path)
+        self.assertEqual(len(se.load_meanings(self.path)["long"]), se.MAX_MEANING_CHARS)
+
+    def test_remove_of_an_unknown_name_says_nothing_was_removed(self):
+        se.ensure_seeded(items("laugh"), self.path)
+        status, _ = se.set_meaning("nope", "", self.path)
+        self.assertEqual(status, "missing")
+
+
+class PromptBlock(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        self._saved_path = se.MEANINGS_PATH
+        se.MEANINGS_PATH = self.path
+
+    def tearDown(self):
+        se.MEANINGS_PATH = self._saved_path
+        self._tmp.cleanup()
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+
+    def test_meaning_sits_next_to_its_token(self):
+        se.store(7, items("laugh", "catjam"))
+        se.save_meanings({"laugh": "laughing / finds it funny"}, self.path)
+        block = se.prompt_block(7, "laugh")
+        laugh_line = [l for l in block.splitlines() if l.startswith("- laugh")][0]
+        self.assertIn("laughing / finds it funny", laugh_line)
+        catjam_line = [l for l in block.splitlines() if l.startswith("- catjam")][0]
+        self.assertNotIn("funny", catjam_line)      # no meaning is invented for it
+        self.assertIn("<:catjam:", catjam_line)     # the token is still usable
+
+    def test_unknown_emojis_are_never_called_laughter(self):
+        se.store(7, items("catjam", "blob"))
+        block = se.prompt_block(7, "catjam bhejo")
+        self.assertIn("never assume one means laughter", block)
+        self.assertIn("A name is not a meaning", block)
+        self.assertIn("when its own name makes the meaning obvious", block)
+
+    def test_known_meanings_come_first(self):
+        se.store(7, items("catjam", "laugh"))
+        se.save_meanings({"laugh": "laughing / finds it funny"}, self.path)
+        block = se.prompt_block(7, "")
+        lines = [l for l in block.splitlines() if l.startswith("- ")]
+        self.assertTrue(lines[0].startswith("- laugh"), block)
+
+    def test_block_still_fits_the_budget(self):
+        se.store(7, [(f"emoji_{i}", 100000000000000000 + i, False) for i in range(200)])
+        block = se.prompt_block(7, "emoji_7 bhejo")
+        self.assertLessEqual(len(block), se.PROMPT_HARD_CAP)
+        self.assertIn("custom emojis hain is server me", block)
+        self.assertIn("prefer one of these over a standard emoji", block.lower())
+
+
+class Commands(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._seeded_once = False
+        se.store(7, items("laugh", "catjam", "bonk"))
+        se.ensure_seeded(items("laugh", "catjam", "bonk"), self.path)   # what startup does
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._seeded_once = False
+
+    def test_parse(self):
+        self.assertEqual(se.parse_command("!emojis"), ("emojis", ""))
+        self.assertEqual(se.parse_command("!emoji list"), ("emojis", ""))
+        self.assertEqual(se.parse_command("!emoji catjam = a cat dancing"),
+                         ("emoji", "catjam = a cat dancing"))
+        self.assertIsNone(se.parse_command("!facts"))
+        self.assertIsNone(se.parse_command("kristy emojis batao"))
+        self.assertIsNone(se.parse_command(""))
+
+    def test_set_and_list(self):
+        reply = se.handle_command("emoji", "catjam = a cat dancing to music", 7, self.path)
+        self.assertIn("catjam", reply)
+        self.assertIn("a cat dancing to music", reply)
+        listing = se.handle_command("emojis", "", 7, self.path)
+        self.assertIn("catjam: a cat dancing to music", listing)
+        self.assertIn("laugh: laughing / finds it funny", listing)   # seeded
+        self.assertIn("bonk: bonk / light teasing", listing)
+
+    def test_unknown_name_is_refused_with_the_list_hint(self):
+        reply = se.handle_command("emoji", "catjamz = typo", 7, self.path)
+        self.assertIn("nahi mila", reply)
+        self.assertIn("!emojis", reply)
+        self.assertNotIn("catjamz", se.load_meanings(self.path))
+
+    def test_usage_when_the_equals_sign_is_missing(self):
+        self.assertIn("!emoji name = meaning", se.handle_command("emoji", "catjam", 7, self.path))
+        self.assertIn("!emoji name = meaning", se.handle_command("emoji", "", 7, self.path))
+
+    def test_clearing_a_meaning(self):
+        se.handle_command("emoji", "catjam = dancing cat", 7, self.path)
+        reply = se.handle_command("emoji", "catjam =", 7, self.path)
+        self.assertIn("Hata diya", reply)
+        self.assertNotIn("catjam", se.load_meanings(self.path))
+
+    def test_dm_has_no_server_emojis(self):
+        reply = se.handle_command("emojis", "", None, self.path)
+        self.assertIn("server channel", reply)
+
+
+if __name__ == "__main__":
+    unittest.main()
