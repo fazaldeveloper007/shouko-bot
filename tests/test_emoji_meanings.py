@@ -132,6 +132,7 @@ class PromptBlock(unittest.TestCase):
         catjam_line = [l for l in block.splitlines() if l.startswith("- catjam")][0]
         self.assertNotIn("funny", catjam_line)      # no meaning is invented for it
         self.assertIn("<:catjam:", catjam_line)     # the token is still usable
+        self.assertIn("meaning not set", catjam_line)
 
     def test_unknown_emojis_are_never_called_laughter(self):
         se.store(7, items("catjam", "blob"))
