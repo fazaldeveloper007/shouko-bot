@@ -363,5 +363,149 @@ class UnknownUsed(unittest.TestCase):
         self.assertEqual(run(se.image_parts("<:emoji_9:900>", 7, download)), [])
 
 
+def gemini_says(text):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+class Labeller(unittest.TestCase):
+    """!emojilabel: what the model says the blank emojis show, a few per run."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "memory" / "emoji_meanings.json"
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._image_cache.clear()
+        se._image_failed.clear()
+        self._saved_path = se.MEANINGS_PATH
+        se.MEANINGS_PATH = self.path
+        self.items = [("emoji_4", 400, False), ("emoji_11", 1100, False),
+                      ("emoji_12", 1200, False), ("emoji_9", 900, False)]
+        se.store(1438772090130923584, self.items)
+
+    def tearDown(self):
+        se.MEANINGS_PATH = self._saved_path
+        self._tmp.cleanup()
+        se._catalog.clear()
+        se._warned.clear()
+        se._mean_cache = {}
+        se._mean_sig = None
+        se._mean_bad_sig = None
+        se._image_cache.clear()
+        se._image_failed.clear()
+
+    def _download(self):
+        async def download(url):
+            return b"\x89PNG" + url.encode(), "image/png"
+        return download
+
+    def _generate(self, answers):
+        calls = []
+
+        async def generate(payload):
+            calls.append(payload)
+            return gemini_says(answers[min(len(calls) - 1, len(answers) - 1)])
+
+        generate.calls = calls
+        return generate
+
+    def test_reads_the_two_lines(self):
+        self.assertEqual(se.label_lines("Furina\ncheerful, jab koi khush ho"),
+                         ("Furina", "cheerful, jab koi khush ho"))
+        self.assertEqual(se.label_lines("Name: Neuvillette\nMeaning: serious/deadpan"),
+                         ("Neuvillette", "serious/deadpan"))
+        self.assertEqual(se.label_lines("Furina"), ("Furina", ""))
+
+    def test_unsure_answers_are_never_turned_into_a_name(self):
+        for text in ("unknown", "Unknown\n-", "I am not sure who this is",
+                     "This looks like a smiling character from a game I cannot name", ""):
+            self.assertEqual(se.label_lines(text), ("", ""), text)
+
+    def test_labels_a_batch_and_marks_it_auto(self):
+        generate = self._generate(["Furina\ncheerful, jab koi khush ho",
+                                   "unknown\n-"])
+        report = run(se.label_unknown(1438772090130923584, self.items,
+                                      self._download(), generate, limit=2))
+        self.assertEqual(report["batch"], 2)
+        self.assertEqual([k for k, _v in report["labelled"]], ["emoji_4"])
+        self.assertEqual(report["unknown"], ["emoji_11"])
+        meanings = se.meanings_for(1438772090130923584, self.path)
+        self.assertEqual(meanings["emoji_4"], "Furina: cheerful, jab koi khush ho")
+        self.assertNotIn("emoji_11", meanings)
+        self.assertIn("1438772090130923584:emoji_4", se.load_auto(self.path))
+        self.assertEqual(report["left"], 3)          # emoji_11, 12, 9 still blank
+
+    def test_the_second_run_does_not_pay_for_the_unsure_ones_again(self):
+        generate = self._generate(["unknown\n-"])
+        first = run(se.label_unknown(1438772090130923584, self.items,
+                                     self._download(), generate, limit=1))
+        self.assertEqual(first["unknown"], ["emoji_4"])
+        second = run(se.label_unknown(1438772090130923584, self.items,
+                                      self._download(), generate, limit=1))
+        self.assertEqual(second["batch"], 1)
+        self.assertNotIn("emoji_4", [k for k, _v in second["labelled"]] + second["unknown"])
+
+    def test_retry_tries_them_again(self):
+        generate = self._generate(["unknown\n-"])
+        run(se.label_unknown(1438772090130923584, self.items, self._download(), generate, limit=1))
+        retry = run(se.label_unknown(1438772090130923584, self.items,
+                                     self._download(), generate, limit=1, retry=True))
+        self.assertEqual(retry["batch"], 1)
+        self.assertEqual(retry["unknown"], ["emoji_4"])
+
+    def test_a_known_emoji_is_never_labelled(self):
+        se.save_meanings({"1438772090130923584:emoji_9": "gun: mazaak ki dhamki"}, self.path)
+
+        async def generate(payload):
+            raise AssertionError("no call for an emoji that already has a meaning")
+
+        report = run(se.label_unknown(1438772090130923584, self.items,
+                                      self._download(), generate, limit=5))
+        self.assertNotIn("emoji_9", [k for k, _v in report["labelled"]])
+
+    def test_a_failed_call_is_reported_not_invented(self):
+        async def download(url):
+            return None
+
+        async def generate(payload):
+            raise AssertionError("no call without a picture")
+
+        report = run(se.label_unknown(1438772090130923584, self.items, download, generate, limit=2))
+        self.assertEqual(report["labelled"], [])
+        self.assertEqual(len(report["failed"]), 2)
+        self.assertEqual(se.meanings_for(1438772090130923584, self.path), {})
+
+    def test_the_report_says_what_happened(self):
+        text = se.format_label_report({"batch": 2, "labelled": [("emoji_4", "Furina: cheerful")],
+                                       "unknown": ["emoji_11"], "failed": [], "left": 2})
+        self.assertIn("1 emoji label kiye", text)
+        self.assertIn("emoji_4 = Furina: cheerful", text)
+        self.assertIn("1 identify nahi ho paye", text)
+        self.assertIn("Abhi 2 emoji bache hain", text)
+        self.assertIn("_auto", text)
+        empty = se.format_label_report({"batch": 0})
+        self.assertIn("bacha nahi", empty)
+
+    def test_his_own_edit_takes_the_entry_back(self):
+        generate = self._generate(["Furina\ncheerful"])
+        run(se.label_unknown(1438772090130923584, self.items, self._download(), generate, limit=1))
+        self.assertIn("1438772090130923584:emoji_4", se.load_auto(self.path))
+        se.set_meaning("emoji_4", "shant/cool, jab koi chill ho", self.path,
+                       guild_id=1438772090130923584)
+        self.assertNotIn("1438772090130923584:emoji_4", se.load_auto(self.path))
+        self.assertEqual(se.meanings_for(1438772090130923584, self.path)["emoji_4"],
+                         "shant/cool, jab koi chill ho")
+
+    def test_listing_marks_the_auto_entries(self):
+        generate = self._generate(["Furina\ncheerful, jab koi khush ho"])
+        run(se.label_unknown(1438772090130923584, self.items, self._download(), generate, limit=1))
+        listing = se.handle_command("emojis", "", 1438772090130923584, self.path)
+        self.assertIn("emoji_4: Furina: cheerful, jab koi khush ho (auto)", listing)
+        self.assertIn("emoji_11: (meaning nahi set)", listing)
+
+
 if __name__ == "__main__":
     unittest.main()
