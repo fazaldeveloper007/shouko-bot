@@ -419,8 +419,7 @@ def prompt_block(guild_id, message_text=""):
     lines, used = [], 0
     for name, eid, animated, meaning in chosen:
         line = f"- {name} = {token(name, eid, animated)}"
-        if meaning:
-            line += f" - {meaning}"
+        line += f" - {meaning}" if meaning else " - meaning not set"
         if used + len(line) + 1 > budget:
             break
         lines.append(line)
