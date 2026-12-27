@@ -370,7 +370,8 @@ def prompt_block(message_text="", path=None):
         *big_lines,
         *stub_lines,
         "Use them naturally when they fit. Do not recite the list. A \"lamba note\" shown by "
-        "key only is available in full if the talk turns to it - say you have it and use it.",
+        "key only is available in full if the talk turns to it - say you have it and use it. "
+        "Reach for one only when it genuinely helps; do not show off what you remember.",
     ])
     if len(text) > PROMPT_MAX_CHARS:
         text = text[:PROMPT_MAX_CHARS].rsplit("\n", 1)[0] + "\n(baaki facts memory/facts.json me hain)"
