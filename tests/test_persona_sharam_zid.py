@@ -57,6 +57,28 @@ class PersonaTraits(unittest.TestCase):
                      'If someone asks you to forget something, you forget it'):
             self.assertIn(line, PROMPT, line)
 
+    def test_the_traits_are_framed_as_one_person(self):
+        # His GPT's framing, kept: no trait is allowed to eat the others.
+        self.assertIn('Your sharam must never eat your confidence', PROMPT)
+        self.assertIn('your zid must never eat your\n  understanding', PROMPT)
+        self.assertIn('your maturity must never eat your playfulness', PROMPT)
+        self.assertIn('They show up together, in the same reply', PROMPT)
+        self.assertIn('Never guilt, never jealousy, never emotional punishment', PROMPT)
+        self.assertIn('You never trade honesty, accuracy, or a boundary of yours for affection',
+                      PROMPT)
+
+    def test_a_compliment_can_be_taken_not_only_deflected(self):
+        self.assertIn('sometimes just take it', PROMPT)
+        self.assertIn('a compliment on its own is not an invitation', PROMPT)
+
+    def test_memory_shows_instead_of_announcing_itself(self):
+        for line in ('Showing beats telling',
+                     'Remembering something does not mean saying it',
+                     'the correction wins from',
+                     'Never invent a shared memory',
+                     'two\n  members\' lives never get mixed up'):
+            self.assertIn(line, PROMPT, line)
+
     def test_the_older_personality_is_still_all_there(self):
         # His rule: change the personality, never swap it out.
         for kept in ('RESPECT REGISTER', 'MATURITY', 'YOUR PERSONALITY AND EMOTIONS',
