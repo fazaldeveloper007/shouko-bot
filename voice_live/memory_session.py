@@ -9,6 +9,7 @@ from voice_live.memory import (MemoryErrorCode, TranscriptBuffer, selected_conte
     extraction_request, parse_candidates, SHORT_PERSONA, MAX_TURNS)
 from voice_live.memory_policy import safe_candidates
 from voice_live.duplex_protocol import DuplexTurn
+from voice_live import clocknote
 
 
 class SessionMemory:
@@ -28,7 +29,8 @@ class SessionMemory:
 
     def setup(self, config):
         config = copy.deepcopy(config)
-        config['setup']['systemInstruction'] = {'parts': [{'text': self.persona}, {'text': self.speaker_context}]}
+        config['setup']['systemInstruction'] = {'parts': [{'text': self.persona}, {'text': self.speaker_context},
+            {'text': clocknote.instruction('')}]}
         if self.context:
             config['setup']['systemInstruction']['parts'].append({'text': self.context})
         config['setup']['inputAudioTranscription'] = {}

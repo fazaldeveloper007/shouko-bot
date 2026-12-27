@@ -8,6 +8,7 @@ import time
 import discord
 from voice_live.group_policy import GroupPolicyError
 from voice_live.duplex_protocol import DuplexFlow, DuplexTurn
+from voice_live import clocknote
 from voice_live.gemini import LiveError, require_free_tier
 
 NOTICE_REVISION = 'group-free-future-v2'
@@ -453,7 +454,8 @@ class GroupCoordinator:
 class GroupTurn(DuplexTurn):
     def setup(self):
         result = super().setup()
-        result['setup']['systemInstruction'] = {'parts': [{'text': GROUP_SYSTEM_INSTRUCTION}]}
+        result['setup']['systemInstruction'] = {'parts': [{'text':
+            clocknote.instruction(GROUP_SYSTEM_INSTRUCTION)}]}
         return result
 
 

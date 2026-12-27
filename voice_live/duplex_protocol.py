@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from voice_live.gemini import NativeTurn, LiveError, decode_audio
+from voice_live import clocknote
 from voice_live.session_protocol import SessionTurn
 
 
@@ -29,11 +30,11 @@ class DuplexTurn(SessionTurn):
         config['setup']['realtimeInputConfig']['activityHandling'] = 'START_OF_ACTIVITY_INTERRUPTS'
         # No application token cap or forced-short style for natural conversation.
         config['setup']['generationConfig'].pop('maxOutputTokens', None)
-        config['setup']['systemInstruction'] = {'parts': [{'text':
+        config['setup']['systemInstruction'] = {'parts': [{'text': clocknote.instruction(
             'You are Kristy, an AI voice prototype. Have a friendly Hinglish conversation. '
             'Give complete spoken answers using only this session as context. '
             'Do not claim to be human. Do not request personal information. '
-            'No tools or external actions.'}]}
+            'No tools or external actions.')}]}
         return config
 
     async def receive(self, timeout):
@@ -65,6 +66,8 @@ class DuplexFlow:
         self.barrier = asyncio.Event()
         self.barrier.set()
         self.deadline = None
+        # The clock the setup instruction was written with; a long VC moves past it.
+        self.clock = clocknote.stamp()
 
     async def send_input(self):
         while True:
@@ -84,6 +87,7 @@ class DuplexFlow:
                     self.interrupt_seen = False
                     self.deadline = None
                 await bounded(self.turn.ws.send_json({'realtimeInput': {'activityStart': {}}}), 1)
+                await self.refresh_clock()
             elif kind == 'audio':
                 if not self.active or epoch != self.epoch:
                     raise LiveError('INPUT_EPOCH_INVALID')
@@ -118,6 +122,25 @@ class DuplexFlow:
                 await bounded(self.turn.ws.send_json({'realtimeInput': {'activityEnd': {}}}), 1)
             else:
                 raise LiveError('INPUT_EVENT_INVALID')
+
+    async def refresh_clock(self):
+        """Re-state the time inside a later turn; a Live session sets it only once.
+
+        Only sent when the part of the day has actually moved on, so an ordinary
+        session adds nothing at all to the stream. A clock note is never
+        worth a session: any failure here just skips it.
+        """
+        stamp = clocknote.stamp()
+        if stamp is None or stamp == self.clock:
+            return
+        note = clocknote.turn_note()
+        if not note:
+            return
+        self.clock = stamp
+        try:
+            await bounded(self.turn.ws.send_json({'realtimeInput': {'text': note}}), 1)
+        except Exception:
+            pass
 
     async def receive_output(self):
         while True:
