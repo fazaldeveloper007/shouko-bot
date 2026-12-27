@@ -68,6 +68,7 @@ import schedule_commands
 import delete_own
 import actions
 import announcements
+import clock
 import agent_core
 import gf_mode
 import message_queue
@@ -897,10 +898,10 @@ def query_has_anchor(query):
     )
 
 def current_context():
-    """Ground her in real time so she stops quoting stale training data."""
-    today = time.strftime("%A, %d %B %Y")
+    """Ground her in real time so she stops quoting stale training data, and so
+    she reads the actual time of day instead of guessing it from the chat."""
     return (
-        f"\n\nCURRENT DATE: {today}. Your training data is old and the "
+        f"\n\n{clock.prompt_line()} Your training data is old and the "
         "game has moved on since. Never state the current version, banners, "
         "leaks or news from memory. If no web search results were provided "
         "for a current-events question, say you are not sure and offer to "
