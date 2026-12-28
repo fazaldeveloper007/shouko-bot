@@ -26,6 +26,9 @@ unset KRISTY_ONLY_GUILD_ID ANNOUNCE_ENABLED
 export MUSIC_ENABLED=1
 export KRISTY_LIVE_ENABLED=1
 export KRISTY_LIVE_PRIVATE_CONFIG="$HOME/.config/kristy/live.json"
+# His real creator persona text lives on the phone, not in the repo (history was
+# scrubbed). Fail-open: his file wins when it exists, and the block is empty when not.
+export CREATOR_PERSONA_FILE="${CREATOR_PERSONA_FILE:-$HOME/.config/kristy/creator_persona.py}"
 export KRISTY_LIVE_NOTICE_APPROVED=1
 export KRISTY_LIVE_CONFIRMED_FREE_TIER=1
 export MUSIC_SYNC_COMMANDS=0
