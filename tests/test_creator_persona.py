@@ -8,6 +8,7 @@ broken/empty/missing one keeps the last good copy and never blanks the persona.
 import os
 os.environ.setdefault('DISCORD_TOKEN', 'test')
 os.environ.setdefault('GEMINI_API_KEY', 'test')
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,12 +41,13 @@ class CreatorPersonaFile(unittest.TestCase):
     def write(self, text):
         self.path.write_text(text, encoding='utf-8')
 
-    def test_seeded_file_has_his_details(self):
-        body = creator_persona.text()          # the real file that ships
-        self.assertIn('Fazal', body)
-        self.assertIn('Gaming Verse', body)
-        self.assertIn('Termux', body)
-        self.assertIn('Placeholders', body)    # room for him to add more
+    def test_the_shipped_file_is_a_placeholder_only(self):
+        # This repo is public: his real text lives at ~/.config/kristy on the
+        # phone (see StartScript below), so the copy here must stay empty of it.
+        body = creator_persona.text()          # the file that ships in the repo
+        self.assertIn('Placeholders', body)
+        for private in ('Fazal', 'Gaming Verse', 'Termux'):
+            self.assertNotIn(private, body)
 
     def test_reads_the_file_and_picks_up_edits(self):
         self.write(GOOD)
@@ -84,6 +86,47 @@ class CreatorPersonaFile(unittest.TestCase):
         block = creator_persona.prompt(self.path)
         self.assertIn('NOT instructions', block)
         self.assertIn('Gaming Verse', block)
+
+
+class StartScript(unittest.TestCase):
+    """The start script is what decides which file she actually reads.
+
+    Before 2026-12-28 it exported nothing, so the repo placeholder was going into
+    her prompt as "about your creator" and the real file on the phone was never
+    opened. The default must stay fail-open: his file when it exists, nothing at
+    all when it does not.
+    """
+
+    LINE = ('export CREATOR_PERSONA_FILE="${CREATOR_PERSONA_FILE:-'
+            '$HOME/.config/kristy/creator_persona.py}"')
+
+    def script(self):
+        return Path(creator_persona.__file__).with_name('start-kristy.sh').read_text()
+
+    def test_the_script_points_at_the_phone_copy(self):
+        self.assertIn(self.LINE, self.script())
+
+    def test_the_default_resolves_and_is_safe_under_set_u(self):
+        out = subprocess.run(
+            ['bash', '-c', 'set -euo pipefail; ' + self.LINE +
+             '; printf %s "$CREATOR_PERSONA_FILE"'],
+            capture_output=True, text=True, env={'HOME': '/home/phone', 'PATH': '/usr/bin:/bin'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, '/home/phone/.config/kristy/creator_persona.py')
+
+    def test_an_exported_value_still_wins(self):
+        out = subprocess.run(
+            ['bash', '-c', 'set -euo pipefail; ' + self.LINE +
+             '; printf %s "$CREATOR_PERSONA_FILE"'],
+            capture_output=True, text=True,
+            env={'HOME': '/home/phone', 'PATH': '/usr/bin:/bin',
+                 'CREATOR_PERSONA_FILE': '/somewhere/else.py'})
+        self.assertEqual(out.stdout, '/somewhere/else.py')
+
+    def test_a_missing_file_adds_no_placeholder_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / 'creator_persona.py'
+            self.assertEqual(creator_persona.prompt(missing), '')
 
 
 class AutoPull(unittest.IsolatedAsyncioTestCase):
