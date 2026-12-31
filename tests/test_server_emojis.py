@@ -135,6 +135,41 @@ class Sanitize(unittest.TestCase):
     def test_drops_a_broken_token_with_an_unknown_id(self):
         self.assertEqual(se.sanitize('lo <made_up:%d> bhai' % BAD_ID, 7), 'lo bhai')
 
+    def test_repairs_a_bare_shortcode(self):
+        # Fazal's screenshot, 2026-12-31: the reply ended with ':emoji_44:',
+        # no angle brackets and no id, which Discord printed as plain text.
+        self.assertEqual(se.sanitize('mast tha :kristy_happy:', 7),
+                         'mast tha <:kristy_happy:%d>' % GOOD_ID)
+
+    def test_shortcode_repair_keeps_the_animated_form(self):
+        self.assertEqual(se.sanitize(':party_parrot: go', 7),
+                         '<a:party_parrot:%d> go' % ANIM_ID)
+
+    def test_shortcode_repair_uses_the_catalogue_name(self):
+        self.assertEqual(se.sanitize(':KRISTY_HAPPY:', 7),
+                         '<:kristy_happy:%d>' % GOOD_ID)
+
+    def test_unknown_shortcode_is_left_alone(self):
+        # Ordinary text between two colons must never be eaten or rebuilt.
+        for text in (':not_an_emoji: hi', 'ratio 10:30:45 tha', ':emoji_44: nahi'):
+            self.assertEqual(se.sanitize(text, 7), text)
+
+    def test_a_correct_token_is_not_read_as_a_shortcode(self):
+        text = '<:kristy_happy:%d> aur <a:party_parrot:%d> mast' % (GOOD_ID, ANIM_ID)
+        self.assertEqual(se.sanitize(text, 7), text)
+        mixed = '<:kristy_happy:%d> phir :party_parrot:' % GOOD_ID
+        self.assertEqual(se.sanitize(mixed, 7),
+                         '<:kristy_happy:%d> phir <a:party_parrot:%d>' % (GOOD_ID, ANIM_ID))
+
+    def test_code_is_left_alone(self):
+        inline = 'aise likho `:kristy_happy:  double  space` warna'
+        self.assertEqual(se.sanitize(inline, 7), inline)
+        fence = '```\n:kristy_happy:  x\n```'
+        self.assertEqual(se.sanitize(fence, 7), fence)
+        mixed = 'lo `:kristy_happy:` aur :party_parrot:'
+        self.assertEqual(se.sanitize(mixed, 7),
+                         'lo `:kristy_happy:` aur <a:party_parrot:%d>' % ANIM_ID)
+
 
 class BotWiring(unittest.TestCase):
     def test_bot_uses_the_module(self):
