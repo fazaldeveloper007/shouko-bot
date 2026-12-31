@@ -99,6 +99,11 @@ _HELP_LINE = ("emoji name -> meaning. A key is a bare emoji name (that meaning e
               "are never used as meanings.")
 
 _TOKEN_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):(\d{1,25})>")
+# The same token with the type colon missing, "<emoji_7:1492780835290615909>".
+# Discord does not read that as an emoji: it prints it as plain text. A model
+# copying the list sometimes drops the colon (Fazal saw it on 2026-12-31), so the
+# outgoing check rebuilds it from the catalogue instead of letting it through.
+_BARE_TOKEN_RE = re.compile(r"<([A-Za-z0-9_]{1,32}):(\d{1,25})>")
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 _lock = threading.Lock()
@@ -605,6 +610,11 @@ def prompt_block(guild_id, message_text=""):
 def sanitize(text, guild_id):
     """Strip custom-emoji tokens whose id is not a real emoji in this guild.
 
+    A token that is missing its type colon (``<name:id>``) is repaired into the
+    real ``<:name:id>`` / ``<a:name:id>`` when the id is one of this guild's
+    emojis, because Discord shows the colon-less form as plain text. A broken
+    token whose id is not real is dropped, exactly like a made-up ``<:name:id>``.
+
     Unknown guild / unreadable list -> the text is left alone (we cannot tell a
     real emoji from a made-up one, and stripping would eat the real ones).
     """
@@ -613,8 +623,15 @@ def sanitize(text, guild_id):
     items, available = catalog(guild_id)
     if not available:
         return text
-    ids = {eid for _name, eid, _animated in items}
-    cleaned = _TOKEN_RE.sub(lambda m: m.group(0) if int(m.group(2)) in ids else "", text)
+    known = {eid: (name, animated) for name, eid, animated in items}
+
+    def _repair(match):
+        eid = int(match.group(2))
+        got = known.get(eid)
+        return token(got[0], eid, got[1]) if got else ""
+
+    cleaned = _BARE_TOKEN_RE.sub(_repair, text)
+    cleaned = _TOKEN_RE.sub(lambda m: m.group(0) if int(m.group(2)) in known else "", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
