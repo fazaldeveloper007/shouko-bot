@@ -98,12 +98,24 @@ _HELP_LINE = ("emoji name -> meaning. A key is a bare emoji name (that meaning e
               "yours), _unknown lists the ones it could not identify. Keys starting with _ "
               "are never used as meanings.")
 
-_TOKEN_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):(\d{1,25})>")
-# The same token with the type colon missing, "<emoji_7:1492780835290615909>".
-# Discord does not read that as an emoji: it prints it as plain text. A model
-# copying the list sometimes drops the colon (Fazal saw it on 2026-12-31), so the
-# outgoing check rebuilds it from the catalogue instead of letting it through.
-_BARE_TOKEN_RE = re.compile(r"<([A-Za-z0-9_]{1,32}):(\d{1,25})>")
+_TOKEN_PATTERN = r"<a?:([A-Za-z0-9_]{1,32}):(\d{1,25})>"
+_BARE_TOKEN_PATTERN = r"<([A-Za-z0-9_]{1,32}):(\d{1,25})>"
+# A bare Discord shortcode, ":emoji_44:" - no angle brackets, no id. The model
+# writes this form too (Fazal saw it at the end of a reply, 2026-12-31), and
+# Discord prints it as plain text. Only a name that really is one of this
+# server's emojis is rebuilt, so ordinary text between two colons is kept.
+_SHORTCODE_PATTERN = r":([A-Za-z0-9_]{1,32}):"
+
+_TOKEN_RE = re.compile(_TOKEN_PATTERN)
+_BARE_TOKEN_RE = re.compile(_BARE_TOKEN_PATTERN)
+_SHORTCODE_RE = re.compile(_SHORTCODE_PATTERN)
+# All three shapes in one pass, well-formed first: a token is consumed whole, so
+# the ":name:" inside "<:name:id>" is never seen as a shortcode of its own.
+_ANY_TOKEN_RE = re.compile(
+    f"({_TOKEN_PATTERN})|({_BARE_TOKEN_PATTERN})|({_SHORTCODE_PATTERN})")
+# Markdown code, left exactly as written: an emoji shown as an example inside
+# `inline code` or a ``` fence must not be rewritten into a live token.
+_CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 _lock = threading.Lock()
@@ -608,12 +620,22 @@ def prompt_block(guild_id, message_text=""):
 
 
 def sanitize(text, guild_id):
-    """Strip custom-emoji tokens whose id is not a real emoji in this guild.
+    """Make every custom-emoji shape in this text one Discord will actually show.
 
-    A token that is missing its type colon (``<name:id>``) is repaired into the
-    real ``<:name:id>`` / ``<a:name:id>`` when the id is one of this guild's
-    emojis, because Discord shows the colon-less form as plain text. A broken
-    token whose id is not real is dropped, exactly like a made-up ``<:name:id>``.
+    Three shapes reach here and only one of them renders:
+
+    * ``<:name:id>`` / ``<a:name:id>`` - the real token. Kept when its id is one
+      of this guild's emojis, dropped when it is not, exactly as before.
+    * ``<name:id>`` - the same token with the type colon missing. Rebuilt from
+      the catalogue (name and animated flag both come from there) when the id
+      is real, dropped when it is not.
+    * ``:name:`` - a bare Discord shortcode with no id at all. Rebuilt by name
+      when ``name`` is one of this guild's emojis. When it is not, the text is
+      left alone: a bare ``:something:`` can be ordinary writing and must not
+      be eaten.
+
+    Markdown code is never touched - not the tokens in it, not the spacing - so
+    an emoji shown as an example stays an example.
 
     Unknown guild / unreadable list -> the text is left alone (we cannot tell a
     real emoji from a made-up one, and stripping would eat the real ones).
@@ -624,15 +646,32 @@ def sanitize(text, guild_id):
     if not available:
         return text
     known = {eid: (name, animated) for name, eid, animated in items}
+    by_name = {}
+    for name, eid, animated in items:
+        by_name.setdefault(_norm(name), (name, eid, animated))
 
-    def _repair(match):
-        eid = int(match.group(2))
-        got = known.get(eid)
-        return token(got[0], eid, got[1]) if got else ""
+    def _fix(match):
+        if match.group(1) is not None:                 # <:name:id> / <a:name:id>
+            return match.group(0) if int(match.group(3)) in known else ""
+        if match.group(4) is not None:                 # <name:id>, no type colon
+            eid = int(match.group(6))
+            got = known.get(eid)
+            return token(got[0], eid, got[1]) if got else ""
+        got = by_name.get(_norm(match.group(8)))       # :name:, no id
+        if got is None:
+            return match.group(0)                      # ordinary text: keep it
+        return token(got[0], got[1], got[2])
 
-    cleaned = _BARE_TOKEN_RE.sub(_repair, text)
-    cleaned = _TOKEN_RE.sub(lambda m: m.group(0) if int(m.group(2)) in known else "", cleaned)
-    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    segments, last = [], 0
+    for code in _CODE_RE.finditer(text):
+        segments.append((False, text[last:code.start()]))
+        segments.append((True, code.group(0)))
+        last = code.end()
+    segments.append((False, text[last:]))
+    cleaned = "".join(
+        part if is_code else re.sub(r"[ \t]{2,}", " ", _ANY_TOKEN_RE.sub(_fix, part))
+        for is_code, part in segments)
+    return cleaned.strip()
 
 
 # --- eyes for the unknown ones ----------------------------------------------
