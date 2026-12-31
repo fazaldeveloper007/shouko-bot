@@ -119,6 +119,22 @@ class Sanitize(unittest.TestCase):
         se.store(10, [])
         self.assertEqual(se.sanitize('lo <:made_up:%d> bhai' % BAD_ID, 10), 'lo bhai')
 
+    def test_repairs_a_token_missing_its_type_colon(self):
+        # Fazal's report, 2026-12-31: '<emoji_7:<id>>' reached Discord as text
+        self.assertEqual(se.sanitize('arey <kristy_happy:%d> mast!' % GOOD_ID, 7),
+                         'arey <:kristy_happy:%d> mast!' % GOOD_ID)
+
+    def test_repaired_token_keeps_the_animated_form(self):
+        self.assertEqual(se.sanitize('<party_parrot:%d>' % ANIM_ID, 7),
+                         '<a:party_parrot:%d>' % ANIM_ID)
+
+    def test_repaired_token_uses_the_real_name(self):
+        self.assertEqual(se.sanitize('<wrong_name:%d>' % GOOD_ID, 7),
+                         '<:kristy_happy:%d>' % GOOD_ID)
+
+    def test_drops_a_broken_token_with_an_unknown_id(self):
+        self.assertEqual(se.sanitize('lo <made_up:%d> bhai' % BAD_ID, 7), 'lo bhai')
+
 
 class BotWiring(unittest.TestCase):
     def test_bot_uses_the_module(self):
